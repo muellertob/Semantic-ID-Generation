@@ -8,8 +8,12 @@ Covers:
     averages, duplicate predictions, exact equality of recall_user and hierarchical_user,
     users_with_seen_at_k, optional inputs without user ids, consistency of the optional
     inputs across batches, too few prediction columns
+  - quantizer metrics: codebook usage and entropy per level and the share of distinct ID sequences,
+    computed without a host sync; latent and residual norms
 """
 import math
+from unittest.mock import patch
+
 import pytest
 import torch
 from utils.metrics import MetricAccumulator, calculate_entropy_and_coverage, calculate_quantizer_metrics
@@ -456,3 +460,50 @@ def test_latent_norm_is_the_mean_norm_over_the_batch():
     ids = torch.tensor([[0, 0], [1, 1]])
     metrics = calculate_quantizer_metrics(ids, codebook_size=2, input_tensor=torch.tensor([[3.0, 4.0], [0.0, 0.0]]))
     assert metrics["latent_norm"].item() == 2.5
+
+
+# Batch with a repeated ID sequence, codebook size 3:
+#   row  level 1  level 2  level 3
+#   a    0        1        2
+#   b    0        1        2        (= a)
+#   c    1        0        0
+#   d    2        2        2
+# distinct rows a, c, d               -> p_unique_ids 3 / 4
+# level 1 codes 0, 0, 1, 2: 3 of 3 used, probabilities 1/2, 1/4, 1/4 -> entropy 1.5 ln 2
+# level 2 codes 1, 1, 0, 2: the same counts                           -> 1.5 ln 2
+# level 3 codes 2, 2, 0, 2: 2 of 3 used, probabilities 3/4, 1/4       -> -(3/4 ln 3/4 + 1/4 ln 1/4)
+REPEATED_ROWS = torch.tensor([[0, 1, 2], [0, 1, 2], [1, 0, 0], [2, 2, 2]])
+REPEATED_ROWS_COVERAGES = torch.tensor([1.0, 1.0, 2 / 3])
+REPEATED_ROWS_ENTROPIES = torch.tensor([1.5 * math.log(2), 1.5 * math.log(2),
+                                        -(0.75 * math.log(0.75) + 0.25 * math.log(0.25))])
+
+
+def test_p_unique_ids_counts_a_repeated_id_sequence_once():
+    metrics = calculate_quantizer_metrics(REPEATED_ROWS, codebook_size=3)
+    assert metrics["p_unique_ids"] == torch.tensor(0.75)
+
+
+def test_p_unique_ids_tells_apart_sequences_with_the_same_codes_in_another_order():
+    # both rows hold the codes 0 and 1, so a count that ignores the level order would see one sequence
+    metrics = calculate_quantizer_metrics(torch.tensor([[0, 1], [1, 0]]), codebook_size=2)
+    assert metrics["p_unique_ids"] == torch.tensor(1.0)
+
+
+def test_coverage_and_entropy_follow_unequal_code_frequencies():
+    coverages, entropies = calculate_entropy_and_coverage(REPEATED_ROWS, codebook_size=3)
+    assert torch.equal(coverages, REPEATED_ROWS_COVERAGES)
+    assert torch.allclose(entropies, REPEATED_ROWS_ENTROPIES)
+
+
+def test_usage_entropy_and_unique_ids_need_no_host_sync():
+    # the quantizers compute these metrics in every training step; a host sync there leaves the GPU idle
+    host_sync = AssertionError("host sync")
+    with patch("torch.unique", side_effect=host_sync), \
+            patch.object(torch.Tensor, "cpu", side_effect=host_sync), \
+            patch.object(torch.Tensor, "item", side_effect=host_sync), \
+            patch.object(torch.Tensor, "tolist", side_effect=host_sync):
+        metrics = calculate_quantizer_metrics(REPEATED_ROWS, codebook_size=3)
+
+    assert metrics["p_unique_ids"] == torch.tensor(0.75)
+    assert torch.equal(metrics["layer_coverages"], REPEATED_ROWS_COVERAGES)
+    assert torch.allclose(metrics["layer_entropies"], REPEATED_ROWS_ENTROPIES)

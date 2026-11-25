@@ -194,41 +194,52 @@ class MetricAccumulator:
 
 def calculate_entropy_and_coverage(ids_or_tensor, codebook_size: int):
     """
-    Calculate per-layer codebook coverage and Shannon entropy from batch assignments.
-    
+    Calculate per-layer codebook coverage and Shannon entropy (natural log) from batch assignments.
+
+    Counts every code in a (num_layers, codebook_size) table instead of calling torch.unique, whose
+    output size depends on the data, so this function never forces a host sync (the quantizers call
+    it in every training forward). The ids must lie in [0, codebook_size).
+
     Args:
         ids_or_tensor: A list of tensors of shape (batch_size,), or a single 2D tensor
                        of shape (batch_size, num_layers).
         codebook_size (int): Size of the codebook.
-        
+
     Returns:
         coverages (torch.Tensor): Coverage fraction per layer, shape (num_layers,)
         entropies (torch.Tensor): Shannon entropy per layer, shape (num_layers,)
     """
     if isinstance(ids_or_tensor, list):
-        layers = ids_or_tensor
+        ids = torch.stack(ids_or_tensor, dim=1)
     elif isinstance(ids_or_tensor, torch.Tensor):
-        if ids_or_tensor.dim() == 2:
-            layers = [ids_or_tensor[:, i] for i in range(ids_or_tensor.shape[1])]
-        else:
+        if ids_or_tensor.dim() != 2:
             raise ValueError(f"Expected a 2D tensor of shape (batch_size, num_layers), got shape {ids_or_tensor.shape}")
+        ids = ids_or_tensor
     else:
         raise TypeError(f"Unsupported type for metric calculation: {type(ids_or_tensor)}")
-        
-    coverages = []
-    entropies = []
-    
-    for ids in layers:
-        unique_ids, counts = torch.unique(ids, return_counts=True)
 
-        coverage = torch.tensor(unique_ids.numel() / codebook_size, device=ids.device)
-        coverages.append(coverage)
-        
-        probs = counts.float() / counts.sum()
-        entropy = -(probs * probs.log()).sum()
-        entropies.append(entropy)
-        
-    return torch.stack(coverages), torch.stack(entropies)
+    batch_size, num_layers = ids.shape
+    counts = torch.zeros(num_layers, codebook_size, device=ids.device)
+    counts.scatter_add_(1, ids.t().long(), torch.ones(num_layers, batch_size, device=ids.device))
+
+    coverages = (counts > 0).sum(dim=1) / codebook_size
+    # entr(p) = -p * ln(p), and 0 for an unused code
+    entropies = torch.special.entr(counts / batch_size).sum(dim=1)
+    return coverages, entropies
+
+
+def count_unique_rows(ids: torch.Tensor) -> torch.Tensor:
+    """
+    Number of distinct rows of a 2D tensor, as a 0-dim tensor on its device, without a host sync.
+
+    Sorts the rows lexicographically by stable sorts from the last column to the first, then counts
+    the rows that differ from their predecessor.
+    """
+    order = torch.arange(ids.shape[0], device=ids.device)
+    for column in reversed(range(ids.shape[1])):
+        order = order[torch.sort(ids[order, column], stable=True).indices]
+    rows = ids[order]
+    return 1 + (rows[1:] != rows[:-1]).any(dim=1).sum()
 
 
 def calculate_quantizer_metrics(
@@ -241,7 +252,9 @@ def calculate_quantizer_metrics(
 ) -> dict:
     """
     Calculate harmonized metrics for quantization models (FSQ, ResidualFSQ, RQ-VAE).
-    
+    Every metric stays on the device of ids and this function never forces a host sync (the quantizers call it in
+    every training forward).
+
     Args:
         ids (torch.Tensor): Assignment IDs, shape (batch_size, num_layers) or (batch_size, seq_len)
         codebook_size (int): Size of the codebook
@@ -249,18 +262,15 @@ def calculate_quantizer_metrics(
         first_residual (torch.Tensor, optional): Residual after the first layer
         final_residual (torch.Tensor, optional): Residual after the final layer
         codebooks (list of torch.Tensor, optional): List of codebook parameters/tensors
-        
+
     Returns:
         dict: Dictionary containing the calculated metrics
     """
     batch_size = ids.shape[0]
-    
+
     # unique ID sequences ratio in the batch
-    p_unique_ids = torch.tensor(
-        torch.unique(ids.cpu(), dim=0).shape[0] / batch_size,
-        device=ids.device
-    )
-    
+    p_unique_ids = count_unique_rows(ids) / batch_size
+
     # layer coverages and entropies
     layer_coverages, layer_entropies = calculate_entropy_and_coverage(ids, codebook_size)
     
