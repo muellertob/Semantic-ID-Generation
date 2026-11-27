@@ -10,15 +10,19 @@ Verifies:
   - the seq2seq.checkpoint_metric block ({metric, k}) selects the metric for checkpointing / early stopping
     (default recall at k=5) and resuming restores the best value of that metric
   - the optional on_validation callback gets one record per validation and can stop training
+  - the logged train and eval losses are means over the steps, and reading them does not grow with the steps
 
 Fixtures (seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences)
 are defined in tests/integration/conftest.py.
 """
+import logging
 import math
+import sys
 import pytest
 import torch
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from torch.utils.data import DataLoader
 from omegaconf import OmegaConf
 
 
@@ -652,3 +656,84 @@ class TestValidationCallback:
             raise RuntimeError("reporter failed")
         with pytest.raises(RuntimeError, match="reporter failed"):
             train_with_callback(on_validation)
+
+
+# evaluate_loss over 3 examples in batches of 2 and 1:
+# batch   loss   unreduced_loss (per example, per token)   token sums
+# 1       1.0    [[1, 2], [3, 4]]                           [4, 6]
+# 2       3.0    [[5, 6]]                                   [5, 6]
+# mean loss over batches (1 + 3) / 2 = 2.0; token losses over examples [9, 12] / 3 = [3.0, 4.0]
+def _evaluate_loss_of_two_batches():
+    from train_seq2seq import evaluate_loss
+
+    examples = [{"history_tuples": torch.zeros(2, dtype=torch.long), "target_tuples": torch.zeros(2, dtype=torch.long),
+                 "user_ids": torch.tensor(0)}] * 3
+    model = MagicMock(side_effect=[
+        {"loss": torch.tensor(1.0), "unreduced_loss": torch.tensor([[1.0, 2.0], [3.0, 4.0]])},
+        {"loss": torch.tensor(3.0), "unreduced_loss": torch.tensor([[5.0, 6.0]])},
+    ])
+    return evaluate_loss(model, DataLoader(examples, batch_size=2), torch.device("cpu"))
+
+
+def test_evaluate_loss_averages_the_loss_over_batches():
+    assert _evaluate_loss_of_two_batches()[0] == 2.0
+
+
+def test_evaluate_loss_averages_the_token_losses_over_examples():
+    assert _evaluate_loss_of_two_batches()[1] == {"eval_loss_token_1": 3.0, "eval_loss_token_2": 4.0}
+
+
+@patch("train_seq2seq.compute_metrics", return_value=FAKE_REPORT)
+@patch("train_seq2seq.load_sequences")
+@patch("train_seq2seq.TigerSeq2Seq")
+def test_logged_train_loss_is_the_mean_over_the_steps(
+        mock_model_class, mock_load_data, _, caplog,
+        seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences):
+    # 10 train rows at batch 2 = 5 steps with losses 1..5, mean 3.0; then 1 eval batch (2 rows) with loss 7.0
+    from train_seq2seq import run_training
+
+    losses = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0]
+    mock_seq2seq_model.side_effect = [{"loss": torch.tensor(v, requires_grad=True)} for v in losses]
+    mock_model_class.return_value = mock_seq2seq_model
+    mock_load_data.return_value = (mock_amazon_sequences, 10, 20)
+    _, config_path = seq2seq_config
+
+    with caplog.at_level(logging.INFO, logger="train_seq2seq"):
+        run_training(config_path, semids_path, overrides=["seq2seq.num_epochs=1"])
+
+    # the learning rate at the end of the line is not part of this rule
+    epoch_lines = [r.getMessage().split(" | LR")[0] for r in caplog.records if r.getMessage().startswith("Epoch 1:")]
+    assert epoch_lines == ["Epoch 1: Train Loss: 3.0000 | Eval Loss: 7.0000"]
+
+
+def _host_reads_of_train_seq2seq(batch_size, monkeypatch, seq2seq_config, semids_path, mock_seq2seq_model,
+                                 mock_amazon_sequences):
+    """Counts the calls in train_seq2seq.py itself that copy a tensor to the host (each one waits for the GPU)."""
+    from train_seq2seq import run_training
+
+    reads = []
+    for name in ("item", "cpu", "tolist"):
+        original = getattr(torch.Tensor, name)
+
+        def counted(self, *args, _name=name, _original=original, **kwargs):
+            if sys._getframe(1).f_code.co_filename.endswith("train_seq2seq.py"):
+                reads.append(_name)
+            return _original(self, *args, **kwargs)
+        monkeypatch.setattr(torch.Tensor, name, counted)
+    _, config_path = seq2seq_config
+    with patch("train_seq2seq.compute_metrics", return_value=FAKE_REPORT), \
+            patch("train_seq2seq.load_sequences", return_value=(mock_amazon_sequences, 10, 20)), \
+            patch("train_seq2seq.TigerSeq2Seq", return_value=mock_seq2seq_model):
+        run_training(config_path, semids_path, overrides=["seq2seq.num_epochs=1", f"seq2seq.batch_size={batch_size}"])
+    monkeypatch.undo()
+    return reads
+
+
+def test_host_reads_do_not_grow_with_the_number_of_steps(
+        monkeypatch, seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences):
+    # batch 1: 10 train steps and 2 eval batches; batch 2: 5 train steps and 1 eval batch. Either way one read of
+    # the epoch's train loss and one of the eval loss (the mock has no per-token loss). Only the reads in
+    # train_seq2seq.py count: Adam on the CPU reads its step counter in every step by itself.
+    fixtures = (seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences)
+    reads = [_host_reads_of_train_seq2seq(batch_size, monkeypatch, *fixtures) for batch_size in (1, 2)]
+    assert reads == [["item", "item"], ["item", "item"]]

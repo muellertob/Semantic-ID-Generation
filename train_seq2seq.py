@@ -64,7 +64,8 @@ def evaluate_loss(model, dataloader, device):
     Compute validation loss and return a breakdown of token-level losses.
     """
     model.eval()
-    total_loss = 0
+    # summed on the device and read once after the pass
+    total_loss = torch.zeros((), device=device)
     total_loss_per_token = None
     is_cuda = (device.type == 'cuda')
     
@@ -81,26 +82,25 @@ def evaluate_loss(model, dataloader, device):
                     user_ids=user_ids
                 )
             
-            total_loss += outputs['loss'].item()
+            total_loss += outputs['loss']
             
             if 'unreduced_loss' in outputs:
                 # [Batch, SeqLen] -> sum over batch -> [SeqLen]
-                batch_token_loss = outputs['unreduced_loss'].sum(dim=0).cpu()
+                batch_token_loss = outputs['unreduced_loss'].sum(dim=0)
                 if total_loss_per_token is None:
-                    total_loss_per_token = batch_token_loss
-                else:
-                    total_loss_per_token += batch_token_loss
+                    total_loss_per_token = torch.zeros_like(batch_token_loss)
+                total_loss_per_token += batch_token_loss
 
     num_batches = len(dataloader)
     num_samples = len(dataloader.dataset)
-    avg_loss = total_loss / num_batches
+    avg_loss = total_loss.item() / num_batches
     
     token_losses = {}
     if total_loss_per_token is not None:
         # average over total samples to get true token-level loss
-        avg_token_loss = total_loss_per_token / num_samples
+        avg_token_loss = (total_loss_per_token / num_samples).tolist()
         for i, val in enumerate(avg_token_loss):
-            token_losses[f"eval_loss_token_{i+1}"] = val.item()
+            token_losses[f"eval_loss_token_{i+1}"] = val
             
     return avg_loss, token_losses
 
@@ -443,7 +443,8 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
     
     for epoch in range(start_epoch, num_epochs):
         model.train()
-        total_loss = 0
+        # summed on the device and read once per epoch
+        total_loss = torch.zeros((), device=device)
         progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs}")
         
         for batch in progress_bar:
@@ -471,11 +472,11 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
                 scheduler.step() # step scheduler every batch
             global_step += 1
             
-            total_loss += loss.item()
+            total_loss += loss.detach()
             current_lr = scheduler.get_last_lr()[0] if scheduler is not None else optimizer.param_groups[0]['lr']
-            progress_bar.set_postfix({'loss': loss.item(), 'lr': current_lr})
+            progress_bar.set_postfix({'lr': current_lr})
             
-        avg_train_loss = total_loss / len(train_loader)
+        avg_train_loss = total_loss.item() / len(train_loader)
         
         avg_eval_loss, eval_token_losses = evaluate_loss(model, eval_loader_loss, device)
         
