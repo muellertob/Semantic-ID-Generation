@@ -250,18 +250,16 @@ def train(model, data, optimizer, num_epochs, device, config):
             if scheduler is not None:
                 scheduler.step()
 
-            total_metrics["Loss"] = total_metrics.get("Loss", 0.0) + result.loss.item()
-            total_metrics["Reconstruction Loss"] = total_metrics.get("Reconstruction Loss", 0.0) + result.reconstruction_loss.item()
-            total_metrics["Quantization Loss"] = total_metrics.get("Quantization Loss", 0.0) + result.quantization_loss.item()
-            
-            for k, v in result.metrics.items():
-                if v.numel() > 1:
-                    if k not in total_metrics:
-                        total_metrics[k] = v.cpu().clone()
-                    else:
-                        total_metrics[k] += v.cpu()
-                else:
-                    total_metrics[k] = total_metrics.get(k, 0.0) + (v.item() if isinstance(v, torch.Tensor) else v)
+            # summed on the device and read once per epoch
+            values = {"Loss": result.loss, "Reconstruction Loss": result.reconstruction_loss,
+                      "Quantization Loss": result.quantization_loss, **result.metrics}
+            for k, v in values.items():
+                if k not in total_metrics:
+                    total_metrics[k] = torch.zeros_like(v)
+                total_metrics[k] += v.detach()
+
+        # scalars as floats, per-level values as CPU tensors
+        total_metrics = {k: v.cpu() if v.numel() > 1 else v.item() for k, v in total_metrics.items()}
 
         # calculate epoch statistics
         n_batches = len(train_loader)

@@ -1,6 +1,6 @@
 """
 Integration tests for the quantizer training script (train_quantizer.py): model construction from the config and
-the batches of the training loop.
+the batches and the logged epoch statistics of the training loop.
 """
 from unittest.mock import patch
 
@@ -9,6 +9,7 @@ import torch
 from omegaconf import OmegaConf
 
 from modules.fsq.quantization import FixedScaleResidualFSQ
+from schemas.vae import VaeOutput
 from train_quantizer import create_model, train
 
 
@@ -111,6 +112,56 @@ def test_train_rejects_a_batch_size_larger_than_the_data():
         _train_one_epoch(n_items=2, batch_size=3)
     assert str(error.value) == ("data.batch_size is 3 but there are only 2 items to train on: "
                                 "with full batches only, an epoch would have no training step")
+
+
+def _train_with_outputs(n_items, outputs):
+    """Trains one epoch at batch size 2 with the forward pass returning `outputs` in turn; returns the epoch stats."""
+    model = create_model(_rfsq_fixed_config(), input_dim=8)
+    config = OmegaConf.create({"data": {"batch_size": 2}, "general": {"seed": 42, "use_wandb": False},
+                               "model": {"quantizer_type": "rfsq_fixed"}, "train": {}})
+    with patch.object(model, "forward", side_effect=outputs):
+        return train(model, torch.randn(n_items, 8), torch.optim.SGD(model.parameters(), lr=0.1), 1,
+                     torch.device("cpu"), config)
+
+
+def _output(loss, reconstruction_loss, quantization_loss, p_unique_ids, layer_coverages):
+    # a leaf that needs a gradient, so that the loop's backward pass runs
+    return VaeOutput(loss=torch.tensor(loss, requires_grad=True),
+                     reconstruction_loss=torch.tensor(reconstruction_loss),
+                     quantization_loss=torch.tensor(quantization_loss),
+                     metrics={"p_unique_ids": torch.tensor(p_unique_ids),
+                              "layer_coverages": torch.tensor(layer_coverages)})
+
+
+# value                 step 1      step 2      epoch stat
+# Loss                  1.0         3.0         2.0    mean over the steps
+# Reconstruction Loss   0.25        0.75        0.5
+# Quantization Loss     0.75        2.25        1.5
+# p_unique_ids          0.5         1.0         0.75
+# layer_coverages       [1, 2]      [3, 4]      2.5    per-level means [2, 3], then their mean
+def test_train_logs_the_mean_over_the_steps_of_every_loss_and_metric():
+    results = _train_with_outputs(4, [_output(1.0, 0.25, 0.75, 0.5, [1.0, 2.0]),
+                                      _output(3.0, 0.75, 2.25, 1.0, [3.0, 4.0])])
+    assert results == [{"Epoch": 0, "Learning Rate": 0.1, "Loss": 2.0, "Reconstruction Loss": 0.5,
+                        "Quantization Loss": 1.5, "p_unique_ids": 0.75, "layer_coverages": 2.5}]
+
+
+def _host_reads_in_one_epoch(n_items, monkeypatch):
+    """Counts the calls that copy a tensor to the host (each one waits for the GPU) in one epoch at batch size 2."""
+    reads = []
+    for name in ("item", "cpu", "tolist"):
+        original = getattr(torch.Tensor, name)
+        monkeypatch.setattr(torch.Tensor, name,
+                            lambda self, *args, _name=name, _original=original, **kwargs:
+                            reads.append(_name) or _original(self, *args, **kwargs))
+    _train_with_outputs(n_items, [_output(1.0, 0.25, 0.75, 0.5, [1.0, 2.0])] * (n_items // 2))
+    monkeypatch.undo()
+    return reads
+
+
+def test_train_host_reads_do_not_grow_with_the_number_of_steps(monkeypatch):
+    # 2 steps vs 4 steps: a read in every step would give the larger epoch more reads
+    assert _host_reads_in_one_epoch(8, monkeypatch) == _host_reads_in_one_epoch(4, monkeypatch)
 
 
 @pytest.mark.parametrize("path", ["config/fsq/amazon_toy_gts.yaml", "config/fsq/amazon_toy_rfsq_fixed_gts.yaml",
