@@ -1,6 +1,7 @@
 """
 Tests of the residual update in modules/rqvae/quantization.py (ResidualVectorQuantizer):
-which commitment terms reach the encoder, with and without commit_all_levels.
+which commitment terms reach the encoder, with and without commit_all_levels, and that a training forward
+makes no host sync.
 
 Fixture (hand-checkable, 2 levels, latent dim 2, beta = 0.25, codebooks set by hand):
   x                    = [1, 0]
@@ -141,3 +142,18 @@ def test_logged_loss_terms_carry_no_graph():
 def test_latent_norm_is_the_norm_of_the_encoder_output_not_of_a_residual():
     # x = [1, 0] has norm 1; the level-2 residual [0.5, 0] would give 0.5
     assert _quantizer(commit_all_levels=False)(_x()).metrics["latent_norm"].item() == 1.0
+
+
+# A host sync makes the CPU wait for the GPU, so it cannot queue the next operations while the GPU works. One
+# warm-up forward first: the first call on a device sets up its libraries, which is not the per-step cost.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="host syncs exist only with a CUDA device")
+@pytest.mark.parametrize("commit_all_levels", [False, True])
+def test_training_forward_makes_no_host_sync(commit_all_levels):
+    rvq = _quantizer(commit_all_levels).cuda().train()
+    x = torch.randn(4, 2, device="cuda")
+    rvq(x)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        rvq(x)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")

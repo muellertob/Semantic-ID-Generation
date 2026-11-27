@@ -237,7 +237,7 @@ class ResidualVectorQuantizer(nn.Module):
 
     def forward(self, x: Tensor, temperature: float = 1.0, **kwargs) -> QuantizeOutput:
         res = x
-        quantize_loss = torch.tensor(0.0, device=x.device)
+        quantize_loss = torch.zeros((), device=x.device)
         embs, residuals, sem_ids = [], [], []
         level_loss_terms = []
         first_residual = None

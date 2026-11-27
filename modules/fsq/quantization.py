@@ -109,7 +109,7 @@ class FSQ(FSQCore):
         # flatten back to the global latent dimension
         out_emb = out_emb.view(batch_size, -1)
         
-        loss = torch.tensor(0.0, device=self.device)
+        loss = torch.zeros((), device=self.device)
         
         with torch.no_grad():
             metrics = calculate_quantizer_metrics(
@@ -193,7 +193,7 @@ class ResidualFSQ(nn.Module):
             
         sem_ids = torch.stack(indices_stack, dim=1)
         # no quantization loss for FSQ, only reconstruction loss is used in the VAE framework
-        loss = torch.tensor(0.0, device=x.device)
+        loss = torch.zeros((), device=x.device)
         final_residual = residual
         
         with torch.no_grad():
@@ -270,15 +270,15 @@ class FixedScaleResidualFSQ(nn.Module):
 
         if self.training and self.quantizer_dropout > 0:
             batch = x.shape[0]
-            selected = torch.rand(batch, 1) < self.quantizer_dropout
-            n_kept = torch.randint(1, self.codebook_layers + 1, (batch, 1))
-            n_kept = torch.where(selected, n_kept, torch.full_like(n_kept, self.codebook_layers)).to(x.device)
+            selected = torch.rand(batch, 1, device=x.device) < self.quantizer_dropout
+            n_kept = torch.randint(1, self.codebook_layers + 1, (batch, 1), device=x.device)
+            n_kept = torch.where(selected, n_kept, torch.full_like(n_kept, self.codebook_layers))
             quantized_out = sum(q * (n_kept > i) for i, q in enumerate(level_outputs))
         else:
             quantized_out = sum(level_outputs)
 
         ids = torch.stack(indices_stack, dim=1)
-        loss = torch.tensor(0.0, device=x.device)
+        loss = torch.zeros((), device=x.device)
 
         with torch.no_grad():
             # input_tensor is the soft-clamped input (the input of level 1), so relative residual

@@ -397,8 +397,19 @@ def test_quantizer_dropout_draws_one_selection_and_one_length_per_example():
     with rand_draw as rand, n_draw as randint:
         FixedScaleResidualFSQ([3], codebook_layers=3, quantizer_dropout=1.0)(_dropout_latent())
 
-    rand.assert_called_once_with(3, 1)
-    randint.assert_called_once_with(1, 4, (3, 1))
+    assert rand.call_count == 1 and rand.call_args.args == (3, 1)
+    assert randint.call_count == 1 and randint.call_args.args == (1, 4, (3, 1))
+
+
+def test_quantizer_dropout_draws_on_the_input_device():
+    # the latent is built on the CPU, so the draws must be made on the CPU; on a GPU, drawing on the CPU would
+    # need a copy to the GPU that makes the host wait in every training step
+    rand_draw, n_draw = _draws([0.0, 0.0, 0.0], [1, 2, 3])
+    with rand_draw as rand, n_draw as randint:
+        FixedScaleResidualFSQ([3], codebook_layers=3, quantizer_dropout=1.0)(_dropout_latent())
+
+    assert rand.call_args.kwargs == {"device": torch.device("cpu")}
+    assert randint.call_args.kwargs == {"device": torch.device("cpu")}
 
 
 def test_quantizer_dropout_passes_no_gradient_through_a_dropped_level():
@@ -423,3 +434,24 @@ def test_quantizer_dropout_outside_zero_to_one_is_rejected():
         FixedScaleResidualFSQ([3], quantizer_dropout=1.5)
 
     assert str(error.value) == "quantizer_dropout must be a probability between 0 and 1, got 1.5"
+
+
+# A host sync makes the CPU wait for the GPU, so it cannot queue the next operations while the GPU works. One
+# warm-up forward first: the first call on a device sets up its libraries, which is not the per-step cost.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="host syncs exist only with a CUDA device")
+@pytest.mark.parametrize("make_quantizer, dim", [
+    pytest.param(lambda: FSQ(level_list=[8, 6, 5]), 3, id="fsq"),
+    pytest.param(lambda: ResidualFSQ(dim=8, level_list=[3, 2], codebook_layers=2, inner_dim=4), 8, id="residual_fsq"),
+    pytest.param(lambda: FixedScaleResidualFSQ([3, 2], codebook_layers=2), 2, id="fixed_scale"),
+    pytest.param(lambda: FixedScaleResidualFSQ([3, 2], codebook_layers=2, quantizer_dropout=0.5), 2,
+                 id="fixed_scale_with_dropout"),
+])
+def test_training_forward_makes_no_host_sync(make_quantizer, dim):
+    quantizer = make_quantizer().cuda().train()
+    x = torch.randn(4, dim, device="cuda")
+    quantizer(x)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        quantizer(x)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
