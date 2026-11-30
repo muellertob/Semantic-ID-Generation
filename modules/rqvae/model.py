@@ -44,6 +44,5 @@ def RQ_VAE(
             quantizer=quantizer, 
             input_dim=input_dim, 
             latent_dim=latent_dim,
-            normalize=normalize,
-            sum_over_dims=True
+            normalize=normalize
         )

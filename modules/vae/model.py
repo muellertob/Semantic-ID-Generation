@@ -28,13 +28,12 @@ class QuantizedAutoEncoder(nn.Module):
         input_dim: int,
         latent_dim: int,
         loss_type: str = "mse",
-        normalize: bool = True,
-        sum_over_dims: bool = False
+        normalize: bool = True
     ):
         """
-        sum_over_dims: True sums the reconstruction error over the input dimensions per item (TIGER's squared
-        norm; RQ-VAE, whose beta is defined on that scale); False averages over all entries (FSQ).
-        Both average over the batch.
+        The reconstruction error is summed over the input dimensions per item and averaged over the batch
+        (TIGER's squared norm), for every quantizer: RQ-VAE's beta is defined on that scale, and for the
+        FSQ quantizers, whose only loss it is, the sum keeps Adam's eps far below the gradients.
         """
         super().__init__()
         self.encoder = encoder
@@ -43,8 +42,7 @@ class QuantizedAutoEncoder(nn.Module):
         self.input_dim = input_dim
         self.latent_dim = latent_dim
         self.loss_type = loss_type
-        self.sum_over_dims = sum_over_dims
-        
+
         if normalize:
             self.normalization_layer = nn.Sequential(
                 nn.BatchNorm1d(input_dim, affine=False),
@@ -83,11 +81,8 @@ class QuantizedAutoEncoder(nn.Module):
         
         # calculate reconstruction loss
         loss_fn = F.l1_loss if self.loss_type == "l1" else F.mse_loss
-        if self.sum_over_dims:
-            recon_loss = loss_fn(x_hat, normalized_x, reduction="none").sum(dim=-1).mean()
-        else:
-            recon_loss = loss_fn(x_hat, normalized_x)
-            
+        recon_loss = loss_fn(x_hat, normalized_x, reduction="none").sum(dim=-1).mean()
+
         # combine with optional quantization loss
         total_loss = recon_loss + quant_out.loss
         

@@ -142,7 +142,7 @@ Tests are managed using `pytest`. Configuration options are defined in `pyprojec
 
 - **Input:** High-dimensional vectors (e.g., T5 text embeddings).
 - **Latent Space:** Hierarchical discrete codes (e.g., `[45, 12, 255]`).
-- **Loss:** Reconstruction loss uses `mean` reduction with L2-normalization on both input and reconstruction for semantic consistency on the unit hypersphere.
+- **Loss:** The reconstruction error (`model.loss_type`: `mse` or `l1`) is summed over the input dimensions per item and averaged over the batch (TIGER's squared norm), for every neural quantizer. Its target is the normalized input (BatchNorm + L2 when `model.normalize_inputs`); the reconstruction itself is not normalized.
 - **Decoder:** No `Sigmoid` output activation to support full dynamic range.
 - **SID Evaluation:** `utils/sid_evaluation.py` provides `compute_utilisation` (per-layer codebook usage and perplexity; the returned dict key is still named `coverage`, the project term is "codebook usage").
 - **Schemas:** `schemas/vae.py` defines the `VaeOutput` dataclass (loss, reconstruction loss, quantization loss, a `metrics` dict for diagnostics).
