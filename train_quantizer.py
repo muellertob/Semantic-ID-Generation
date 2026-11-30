@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.optim import lr_scheduler
 from tqdm import tqdm
-from torch.utils.data import DataLoader
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler
 import wandb
 import logging
 import random
@@ -23,7 +23,7 @@ from data.factory import load_data
 from modules.rqvae.model import RQ_VAE
 from modules.fsq.model import FSQ_AutoEncoder, ResidualFSQ_AutoEncoder, FixedScaleResidualFSQ_AutoEncoder
 from utils.model_id_generation import generate_model_id
-from utils.seed import set_seed, seed_worker, get_seeded_generator
+from utils.seed import set_seed, get_seeded_generator
 
 logger = logging.getLogger(__name__)
 
@@ -165,14 +165,14 @@ def train(model, data, optimizer, num_epochs, device, config):
     # Full batches only: the input BatchNorm raises on a batch of one item, and on a few items its statistics
     # degenerate and then enter the running statistics that generate the Semantic IDs. The items left out
     # change every epoch because of the shuffle.
+    # The data stays on the device and each batch is one gather; the loader shares the sampler's generator so 
+    # that the batch order equals that of DataLoader(shuffle=True).
+    generator = get_seeded_generator(config.general.get('seed', 42))
     train_loader = DataLoader(
-        data,
-        batch_size=batch_size,
-        shuffle=True,
-        drop_last=True,
-        generator=get_seeded_generator(config.general.get('seed', 42)),
-        worker_init_fn=seed_worker,
-        pin_memory=(device.type == 'cuda')
+        data.to(device, dtype=torch.float32),
+        sampler=BatchSampler(RandomSampler(range(len(data)), generator=generator), batch_size, drop_last=True),
+        batch_size=None,
+        generator=generator
     )
 
     quantizer_type = config.model.quantizer_type
@@ -236,7 +236,6 @@ def train(model, data, optimizer, num_epochs, device, config):
             model.kmeans_init_codebooks(kmeans_init_data, temperature=current_temperature)
 
         for batch in train_loader:
-            batch = batch.to(device, non_blocking=True).float()
             optimizer.zero_grad(set_to_none=True)
             
             if is_rqvae:

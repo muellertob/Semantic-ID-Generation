@@ -7,10 +7,12 @@ from unittest.mock import patch
 import pytest
 import torch
 from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
 
 from modules.fsq.quantization import FixedScaleResidualFSQ
 from schemas.vae import VaeOutput
 from train_quantizer import create_model, train
+from utils.seed import get_seeded_generator
 
 
 def _rqvae_config(**model):
@@ -112,6 +114,42 @@ def test_train_rejects_a_batch_size_larger_than_the_data():
         _train_one_epoch(n_items=2, batch_size=3)
     assert str(error.value) == ("data.batch_size is 3 but there are only 2 items to train on: "
                                 "with full batches only, an epoch would have no training step")
+
+
+def _forward_batches(data, batch_size, epochs, device):
+    """Trains on `data` with the forward pass wrapped; returns the batches the forward pass received, in order."""
+    model = create_model(_rfsq_fixed_config(), input_dim=8).to(device)
+    config = OmegaConf.create({"data": {"batch_size": batch_size}, "general": {"seed": 42, "use_wandb": False},
+                               "model": {"quantizer_type": "rfsq_fixed"}, "train": {}})
+    with patch.object(model, "forward", wraps=model.forward) as forward:
+        train(model, data, torch.optim.Adam(model.parameters()), epochs, device, config)
+    return [call.args[0] for call in forward.call_args_list]
+
+
+# 5 items at batch 2 for 2 epochs: 2 full batches per epoch, one item left out each time. The second epoch's order
+# comes from the same generator after the first, so it matches only if the loader draws from it as shuffle=True does.
+# Rows the reference loader yields with seed 42 (torch 2.12):
+#   epoch   batches            left out
+#   1       [1, 3], [2, 4]     0
+#   2       [0, 3], [2, 1]     4
+def test_train_batches_are_those_of_the_shuffling_dataloader():
+    data = torch.arange(40, dtype=torch.float32).reshape(5, 8)  # every row distinct
+    reference = DataLoader(data, batch_size=2, shuffle=True, drop_last=True, generator=get_seeded_generator(42))
+    expected = [batch.tolist() for _ in range(2) for batch in reference]
+    batches = _forward_batches(data, batch_size=2, epochs=2, device=torch.device("cpu"))
+    assert [batch.tolist() for batch in batches] == expected
+
+
+def test_train_batches_are_float32_also_from_float64_data():
+    batches = _forward_batches(torch.randn(4, 8, dtype=torch.float64), batch_size=2, epochs=1,
+                               device=torch.device("cpu"))
+    assert [batch.dtype for batch in batches] == [torch.float32, torch.float32]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_train_batches_are_on_the_training_device():
+    batches = _forward_batches(torch.randn(4, 8), batch_size=2, epochs=1, device=torch.device("cuda"))
+    assert [batch.device.type for batch in batches] == ["cuda", "cuda"]
 
 
 def _train_with_outputs(n_items, outputs):
