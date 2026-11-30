@@ -1,13 +1,17 @@
-"""Tests for search/queue.py on trial folders in tmp_path, laid out as the worker writes them."""
+"""Tests for search/queue.py on trial folders and job files in tmp_path, laid out as the worker writes them."""
 import dataclasses
 import json
+import os
+import socket
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
 
 from search import queue
 from search.json_files import create_json
-from search.queue import confirm_spec, final_spec, queue_reruns
+from search.layout import rerun_folder
+from search.queue import Claimed, claim_next, confirm_spec, final_spec, job_state, queue_reruns, release
 from search.spec import TrialSpec
 
 # Two search trials of one cell (Toys, RQ-VAE):
@@ -155,6 +159,18 @@ def test_a_queued_job_with_other_content_is_refused_before_anything_is_written(t
     assert (_queued(tmp_path), job.read_text()) == (["toys/queue/confirm/A-rqvae-t0007-s7.json"], before)
 
 
+def test_a_job_removed_by_hand_is_not_queued_again_while_its_attempts_remain(tmp_path, a_trial):
+    # its old claim would make the new job look taken (or done) forever, so it would never run
+    [job] = queue_reruns(a_trial, "confirm", [7])
+    job.with_suffix(".claim-0").write_text("{}")
+    job.unlink()
+
+    with pytest.raises(ValueError, match="was deleted after a worker took it"):
+        queue_reruns(a_trial, "confirm", [7], run_test=True)
+
+    assert _queued(tmp_path) == ["toys/queue/confirm/A-rqvae-t0007-s7.claim-0"]
+
+
 def test_a_job_queued_by_another_caller_meanwhile_with_other_content_is_refused(tmp_path, a_trial, monkeypatch):
     # two hosts queue the same rerun at once, one with the test set: the loser must not drop its request silently
     other = {"spec": _confirm_a(a_trial, 7).to_json(), "require_gpu": GPU}
@@ -204,3 +220,243 @@ def test_an_empty_seed_list_is_refused(tmp_path, a_trial):
         queue_reruns(a_trial, "confirm", [])
 
     assert _queued(tmp_path) == []
+
+
+# ---- taking and releasing jobs ------------------------------------------------------------------------------------
+# Three jobs in <tmp>/toys/queue; X is older than Y although its name sorts after Y's:
+# | job                             | kind    | mtime | runs in (first attempt)                 |
+# |---------------------------------|---------|-------|-----------------------------------------|
+# | X  confirm/A-rqvae-t0007-s99    | confirm | 100   | rerun/confirm/A-rqvae-t0007/seed_99     |
+# | Y  confirm/A-rqvae-t0007-s7     | confirm | 200   | rerun/confirm/A-rqvae-t0007/seed_7      |
+# | F  final/B-rqvae-t0012-s1       | final   | 300   | rerun/final/B-rqvae-t0012/seed_1        |
+# Every job file carries the same spec, RERUN: these tests are about which job is taken, not what it trains.
+# Claims, releases and heartbeats are written minutes before NOW; GRACE is 15 min, MAX_RETRIES 2.
+NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+RERUN = dataclasses.replace(SPEC_A, phase="confirm", quantizer_seed=99, recommender_seed=99,
+                            source={"from": "/search/toys/A-rqvae/trial_0007"})
+GPU_2080 = "NVIDIA GeForce RTX 2080 Ti"
+CRASH = {**COMPLETE, "status": "failed", "value": None, "failure_class": "crash", "error": "RuntimeError: CUDA error"}
+INFEASIBLE = {**COMPLETE, "status": "failed", "value": None, "failure_class": "infeasible",
+              "error": "CollisionOverflowError: too many collisions"}
+
+
+def _job(dataset, kind, name, mtime, require_gpu=None):
+    path = dataset / "queue" / kind / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    create_json(path, {"spec": RERUN.to_json(), "require_gpu": require_gpu})
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+@pytest.fixture
+def dataset(tmp_path):
+    return tmp_path / "toys"
+
+
+@pytest.fixture
+def x(dataset):
+    return _job(dataset, "confirm", "A-rqvae-t0007-s99.json", 100)
+
+
+@pytest.fixture
+def y(dataset):
+    return _job(dataset, "confirm", "A-rqvae-t0007-s7.json", 200)
+
+
+def _stamp(path, minutes_ago, host="gpu1"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    time = (NOW - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
+    path.write_text(json.dumps({"host": host, "pid": 1, "time": time}))
+
+
+def _taken(job, attempt=0, minutes_ago=60, released=False):
+    _stamp(job.with_suffix(f".claim-{attempt}"), minutes_ago)
+    if released:
+        _stamp(job.with_suffix(f".release-{attempt}"), minutes_ago)
+
+
+def _ended(job, attempt, outcome, beat_minutes_ago=600):
+    """The run folder as the runner leaves it: trial.json with the outcome, a heartbeat that stopped at the end."""
+    folder = rerun_folder(job, attempt)
+    folder.mkdir(parents=True)
+    create_json(folder / "trial.json", {"spec": RERUN.to_json(), "context": {}, "outcome": outcome})
+    _stamp(folder / "heartbeat", beat_minutes_ago)
+
+
+def _beat(job, attempt, minutes_ago):
+    _stamp(rerun_folder(job, attempt) / "heartbeat", minutes_ago)
+
+
+def _side_files(job):
+    return sorted(path.name for path in job.parent.glob(f"{job.stem}.*") if path != job)
+
+
+def test_the_oldest_queued_job_is_claimed(dataset, x, y):
+    claimed = claim_next(dataset, GPU_2080, NOW)
+
+    assert (claimed, json.loads(x.with_suffix(".claim-0").read_text())) == (
+        Claimed(x, 0, RERUN, dataset / "rerun/confirm/A-rqvae-t0007/seed_99"),
+        {"host": socket.gethostname(), "pid": os.getpid(), "time": "2026-11-30T12:00:00+00:00"})
+
+
+def test_final_jobs_are_claimed_before_confirm_jobs(dataset, x, y):
+    # F is the newest job, but finals come first
+    f = _job(dataset, "final", "B-rqvae-t0012-s1.json", 300)
+
+    assert claim_next(dataset, GPU_2080, NOW) == Claimed(f, 0, RERUN, dataset / "rerun/final/B-rqvae-t0012/seed_1")
+
+
+def test_a_claimed_job_is_skipped(dataset, x, y):
+    _taken(x, minutes_ago=1)
+
+    assert claim_next(dataset, GPU_2080, NOW) == Claimed(y, 0, RERUN, dataset / "rerun/confirm/A-rqvae-t0007/seed_7")
+
+
+def test_a_worker_that_loses_the_race_for_a_job_takes_the_next_one(dataset, x, y, monkeypatch):
+    # another worker creates X's claim between this worker's look at the queue and its own create
+    real_create_json = queue.create_json
+
+    def other_worker_first(path, data):
+        if path == x.with_suffix(".claim-0"):
+            _stamp(path, 0, host="gpu2")
+        real_create_json(path, data)
+    monkeypatch.setattr(queue, "create_json", Mock(side_effect=other_worker_first))
+
+    claimed = claim_next(dataset, GPU_2080, NOW)
+
+    assert (claimed, json.loads(x.with_suffix(".claim-0").read_text())) == (
+        Claimed(y, 0, RERUN, dataset / "rerun/confirm/A-rqvae-t0007/seed_7"),
+        {"host": "gpu2", "pid": 1, "time": "2026-11-30T12:00:00+00:00"})
+
+
+@pytest.mark.parametrize("gpu_name, job, folder", [
+    (GPU_2080, "queue/confirm/A-rqvae-t0007-s99.json", "rerun/confirm/A-rqvae-t0007/seed_99"),
+    (GPU, "queue/final/B-rqvae-t0012-s1.json", "rerun/final/B-rqvae-t0012/seed_1"),
+    (None, "queue/confirm/A-rqvae-t0007-s99.json", "rerun/confirm/A-rqvae-t0007/seed_99"),
+], ids=["other-card", "required-card", "no-gpu"])
+def test_a_job_that_requires_a_card_is_taken_only_by_that_card(dataset, x, y, gpu_name, job, folder):
+    # other workers skip F and take X, the oldest job they may run
+    _job(dataset, "final", "B-rqvae-t0012-s1.json", 300, require_gpu=GPU)
+
+    assert claim_next(dataset, gpu_name, NOW) == Claimed(dataset / job, 0, RERUN, dataset / folder)
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["empty-queue", "all-taken"])
+def test_with_nothing_to_take_no_job_is_claimed(dataset, taken):
+    if taken:
+        _taken(_job(dataset, "confirm", "A-rqvae-t0007-s99.json", 100), minutes_ago=1)
+
+    assert claim_next(dataset, GPU_2080, NOW) is None
+
+
+def test_a_crashed_attempt_is_released_and_retried_in_a_folder_of_its_own(dataset, x):
+    # a crash may be the host's fault, not the config's; the failed attempt's folder stays as it is
+    _taken(x)
+    _ended(x, 0, CRASH)
+
+    assert (release(dataset, NOW), claim_next(dataset, GPU_2080, NOW)) == (
+        [x.with_suffix(".release-0")],
+        Claimed(x, 1, RERUN, dataset / "rerun/confirm/A-rqvae-t0007/seed_99-retry1"))
+
+
+# | case                      | heartbeat age | claim age | released | why                                      |
+# |---------------------------|---------------|-----------|----------|------------------------------------------|
+# | dead worker               | 16 min        | 60 min    | yes      | older than the grace                     |
+# | at the grace              | 15 min        | 60 min    | no       | "older than", as for trials              |
+# | live worker               | 14 min        | 60 min    | no       | the heartbeat counts, not the old claim  |
+# | died before its first beat| -             | 16 min    | yes      | the claim time stands in for the beat    |
+# | just taken                | -             | 1 min     | no       | the run has not started its heartbeat yet|
+@pytest.mark.parametrize("beat, claim, released", [(16, 60, True), (15, 60, False), (14, 60, False),
+                                                   (None, 16, True), (None, 1, False)],
+                         ids=["dead", "at-grace", "live", "died-before-beat", "just-taken"])
+def test_an_attempt_is_released_only_when_its_last_sign_of_life_is_older_than_the_grace(dataset, x, beat, claim, released):
+    _taken(x, minutes_ago=claim)
+    if beat is not None:
+        _beat(x, 0, beat)
+
+    assert release(dataset, NOW) == ([x.with_suffix(".release-0")] if released else [])
+
+
+@pytest.mark.parametrize("outcome", [COMPLETE, INFEASIBLE], ids=["complete", "infeasible"])
+def test_a_complete_or_infeasible_attempt_is_never_released(dataset, x, outcome):
+    # a complete run is done; an infeasible config fails again on every seed
+    _taken(x)
+    _ended(x, 0, outcome)
+
+    assert (release(dataset, NOW), claim_next(dataset, GPU_2080, NOW)) == ([], None)
+
+
+def test_after_two_retries_a_crashed_job_is_failed_for_good(dataset, x):
+    _taken(x, 0, released=True)
+    _taken(x, 1, released=True)
+    _taken(x, 2)
+    _ended(x, 2, CRASH)
+
+    assert (release(dataset, NOW), job_state(x, NOW)) == ([], "failed")
+
+
+def test_releasing_again_adds_nothing(dataset, x):
+    _taken(x)
+    _ended(x, 0, CRASH)
+
+    assert (release(dataset, NOW), release(dataset, NOW)) == ([x.with_suffix(".release-0")], [])
+
+
+def test_a_releaser_that_loses_the_race_creates_nothing(dataset, x, monkeypatch):
+    # another releaser creates the release between this one's look at the job and its own create
+    _taken(x)
+    _ended(x, 0, CRASH)
+    real_create_json = queue.create_json
+
+    def other_releaser_first(path, data):
+        if path == x.with_suffix(".release-0"):
+            _stamp(path, 0, host="gpu2")
+        real_create_json(path, data)
+    monkeypatch.setattr(queue, "create_json", Mock(side_effect=other_releaser_first))
+
+    assert (release(dataset, NOW), json.loads(x.with_suffix(".release-0").read_text())) == (
+        [], {"host": "gpu2", "pid": 1, "time": "2026-11-30T12:00:00+00:00"})
+
+
+def test_a_released_attempt_leaves_the_next_attempt_alone(dataset, x):
+    # attempt 0 crashed and was released; attempt 1 was just taken and has no heartbeat yet
+    _taken(x, 0, released=True)
+    _ended(x, 0, CRASH)
+    _taken(x, 1, minutes_ago=1)
+    claim_1 = x.with_suffix(".claim-1").read_text()
+
+    assert (release(dataset, NOW), _side_files(x), x.with_suffix(".claim-1").read_text()) == (
+        [], ["A-rqvae-t0007-s99.claim-0", "A-rqvae-t0007-s99.claim-1", "A-rqvae-t0007-s99.release-0"], claim_1)
+
+
+# | case        | files of X                                    | state    | why                                       |
+# |-------------|-----------------------------------------------|----------|-------------------------------------------|
+# | new         | job only                                      | queued   | nothing taken yet                         |
+# | live        | claim-0, heartbeat 1 min                      | running  | its worker shows life                     |
+# | dead-worker | claim-0, heartbeat 16 min                     | stale    | older than the grace, retries left        |
+# | crashed     | claim-0, outcome crash                        | stale    | a crash is retried like a dead worker     |
+# | complete    | claim-0, outcome complete                     | done     |                                           |
+# | infeasible  | claim-0, outcome infeasible                   | failed   | never retried                             |
+# | released    | claim-0, release-0, outcome crash             | queued   | attempt 1 can be taken                    |
+@pytest.mark.parametrize("prepare, expected", [
+    (lambda x: None, "queued"),
+    (lambda x: (_taken(x), _beat(x, 0, 1)), "running"),
+    (lambda x: (_taken(x), _beat(x, 0, 16)), "stale"),
+    (lambda x: (_taken(x), _ended(x, 0, CRASH)), "stale"),
+    (lambda x: (_taken(x), _ended(x, 0, COMPLETE)), "done"),
+    (lambda x: (_taken(x), _ended(x, 0, INFEASIBLE)), "failed"),
+    (lambda x: (_taken(x, 0, released=True), _ended(x, 0, CRASH)), "queued"),
+], ids=["new", "live", "dead-worker", "crashed", "complete", "infeasible", "released"])
+def test_a_job_is_queued_running_stale_done_or_failed_by_its_last_attempt(x, prepare, expected):
+    prepare(x)
+
+    assert job_state(x, NOW) == expected
+
+
+@pytest.mark.parametrize("call", [lambda dataset, now: claim_next(dataset, GPU, now), release,
+                                  lambda dataset, now: job_state(dataset / "queue/confirm/A-rqvae-t0007-s99.json", now)],
+                         ids=["claim_next", "release", "job_state"])
+def test_a_naive_time_is_refused(dataset, x, call):
+    # a naive time stamped into a claim would make every later comparison with UTC times fail
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        call(dataset, datetime(2026, 11, 30, 12, 0))

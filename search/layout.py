@@ -1,8 +1,9 @@
 """
 Names inside a dataset folder, in one place, so the worker, the reaper and the rerun queue agree on them.
 
-A trial folder is named after the Optuna trial number, so a retried trial gets a folder of its own.
-A rerun job is named after its source trial and seed, so queuing the same rerun twice names the same file.
+Every run writes into a folder of its own: a trial folder is named after the Optuna trial number, a rerun folder
+after kind, source trial, seed and, from the first retry on, the attempt.
+A rerun job is named after source trial and seed, so queuing the same rerun twice names the same file.
 """
 import re
 from pathlib import Path
@@ -20,5 +21,20 @@ def trial_number(folder: str | Path) -> int:
     return int(match.group(1))
 
 
+def queue_dir(dataset_dir: str | Path, kind: str) -> Path:
+    return Path(dataset_dir) / "queue" / kind
+
+
 def job_path(dataset_dir: str | Path, kind: str, study: str, number: int, seed: int) -> Path:
-    return Path(dataset_dir) / "queue" / kind / f"{study}-t{number:04d}-s{seed}.json"
+    return queue_dir(dataset_dir, kind) / f"{study}-t{number:04d}-s{seed}.json"
+
+
+def rerun_folder(job: str | Path, attempt: int) -> Path:
+    """<dataset>/rerun/<kind>/<study>-t<nnnn>/seed_<s> for the first attempt, then seed_<s>-retry<n>."""
+    job = Path(job)
+    match = re.fullmatch(r"(.+-t\d{4,})-s(\d+)\.json", job.name)
+    if match is None:
+        raise ValueError(f"{job} is no rerun job (<study>-t<nnnn>-s<seed>.json)")
+    candidate, seed = match.groups()
+    name = f"seed_{seed}" if attempt == 0 else f"seed_{seed}-retry{attempt}"
+    return job.parent.parent.parent / "rerun" / job.parent.name / candidate / name

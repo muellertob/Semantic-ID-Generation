@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from search.layout import job_path, trial_folder, trial_number
+from search.layout import job_path, rerun_folder, trial_folder, trial_number
 
 
 def test_a_trial_folder_is_named_after_the_four_digit_trial_number():
@@ -25,3 +25,16 @@ def test_a_folder_that_is_no_trial_folder_has_no_trial_number(name):
 
 def test_a_job_is_named_after_its_study_trial_and_seed():
     assert job_path("/search/toys", "final", "B-rqvae", 12, 1) == Path("/search/toys/queue/final/B-rqvae-t0012-s1.json")
+
+
+@pytest.mark.parametrize("attempt, folder", [(0, "seed_1"), (2, "seed_1-retry2")])
+def test_a_rerun_folder_holds_the_kind_and_from_the_first_retry_on_the_attempt(attempt, folder):
+    # the kind keeps a confirm and a final run of one seed apart; a retry never reuses a failed attempt's folder
+    job = "/search/toys/queue/final/B-rqvae-t0012-s1.json"
+
+    assert rerun_folder(job, attempt) == Path("/search/toys/rerun/final/B-rqvae-t0012") / folder
+
+
+def test_a_file_that_is_no_rerun_job_has_no_rerun_folder():
+    with pytest.raises(ValueError, match="is no rerun job"):
+        rerun_folder("/search/toys/queue/final/B-rqvae-t0012-s1.claim-0", 0)
