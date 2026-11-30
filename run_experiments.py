@@ -525,6 +525,14 @@ GTS_EXPERIMENTS = [
         "codebook_size": 288,
     },
     {
+        # squared-error reconstruction as RQ-VAE instead of L1
+        "name": "FSQ_20k_mse",
+        "quant_config": "config/fsq/amazon_toy_gts.yaml",
+        "quant_overrides": {"train.num_epochs": 20000, "model.loss_type": "mse"},
+        "recommender_config": "config/recommender/amazon_toy_grid_fsq_gts.yaml",
+        "codebook_size": 288,
+    },
+    {
         "name": "Residual_FSQ_Simple_HighDim_20k",
         "quant_config": "config/fsq/amazon_toy_rfsq_simple_highdim_gts.yaml",
         "quant_overrides": {"train.num_epochs": 20000},

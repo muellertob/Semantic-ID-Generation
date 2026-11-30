@@ -157,6 +157,15 @@ def test_lr001_variants_differ_from_their_base_only_in_the_learning_rate_and_pat
     assert (old["train.learning_rate"], new["train.learning_rate"]) == (0.001, 0.01)
 
 
+def test_fsq_mse_variant_differs_from_fsq_20k_only_in_the_loss_type_and_paths(written_config):
+    # paired with FSQ_20k of the same seed: the reconstruction loss is the only change
+    old, new = written_config("FSQ_20k"), written_config("FSQ_20k_mse")
+    assert set(old) == set(new)
+    assert {key for key in old if old[key] != new[key]} == {
+        "model.loss_type", "general.model_path", "general.meta_json"}
+    assert (old["model.loss_type"], new["model.loss_type"]) == ("l1", "mse")
+
+
 @pytest.mark.parametrize("grid, level_list", [("866", [8, 6, 6]), ("4444", [4, 4, 4, 4]), ("2x8", [2] * 8)])
 @pytest.mark.parametrize("suffix", ["", "_qd05", "_qd1"])
 def test_rfsq_fixed_variants_write_the_grid_of_their_name_with_one_latent_dimension_per_channel(
