@@ -7,41 +7,34 @@ The reaper tells FAIL and enqueues the same parameters as a new trial, at most M
 
 Every worker reaps before it asks for a trial, so reapers can meet: only the one that creates <trial>/reaped acts.
 """
-import json
 import logging
-import os
-import socket
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import optuna
 from optuna.exceptions import UpdateFinishedTrialError
 from optuna.trial import FrozenTrial, TrialState
 
+from search.heartbeat import alive, require_aware, stamp
 from search.json_files import create_json
-from search.layout import trial_folder
+from search.layout import REAP_MARK, trial_folder
+from search.trial_files import FAILURE_ATTR
 
 logger = logging.getLogger(__name__)
 
-GRACE = timedelta(minutes=15)  # heartbeat every 60 s; the clocks of the servers need to agree to minutes only
 MAX_RETRIES = 2
 
 
 def is_stale(folder: str | Path, trial: FrozenTrial, now: datetime) -> bool:
-    """`now` is timezone-aware; the heartbeat holds UTC, Optuna's start time is the asking host's local time."""
-    if now.tzinfo is None:
-        raise ValueError("now must be timezone-aware")
-    heartbeat = Path(folder) / "heartbeat"
-    if heartbeat.exists():
-        last_beat = datetime.fromisoformat(json.loads(heartbeat.read_text())["time"])
-        return now - last_beat > GRACE
-    # astimezone() reads the naive start as local time
-    # the difference is then taken in UTC, across Daylight Saving Time switches too
-    return now - trial.datetime_start.astimezone() > GRACE
+    """`now` is timezone-aware; before the first beat, the trial's start time stands in for it."""
+    # Optuna stores the start as the asking host's naive local time; astimezone() reads it in this host's time zone,
+    # so all servers are assumed to share one. The difference is then taken in UTC, across Daylight Saving Time too.
+    return not alive(folder, trial.datetime_start.astimezone(), now)
 
 
 def reap(study: optuna.Study, study_dir: str | Path, now: datetime) -> list[int]:
     """End the stale RUNNING trials of `study` and enqueue their retries; returns the numbers this call reaped."""
+    require_aware(now)
     reaped = []
     for trial in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
         folder = trial_folder(study_dir, trial.number)
@@ -49,15 +42,14 @@ def reap(study: optuna.Study, study_dir: str | Path, now: datetime) -> list[int]
             continue
         folder.mkdir(parents=True, exist_ok=True)  # a worker that died right after ask() left no folder
         try:
-            create_json(folder / "reaped", {"host": socket.gethostname(), "pid": os.getpid(),
-                                            "time": now.isoformat(timespec="seconds")})
+            create_json(folder / REAP_MARK, stamp(now))
         except FileExistsError:
             continue  # another reaper has this trial
         try:
             told = study.tell(trial.number, state=TrialState.FAIL, skip_if_finished=True)
         except UpdateFinishedTrialError:  # its worker finished it between our read and our write
             continue
-        if told.state != TrialState.FAIL or "failure" in told.user_attrs:
+        if told.state != TrialState.FAIL or FAILURE_ATTR in told.user_attrs:
             continue  # its worker finished it after all (a worker's own FAIL carries its failure class)
         logger.warning("trial %d is stale: told FAIL", trial.number)
         enqueue_retry(study, trial)

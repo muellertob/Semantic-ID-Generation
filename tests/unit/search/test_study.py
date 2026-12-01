@@ -10,9 +10,10 @@ from optuna.pruners import NopPruner
 from optuna.study import StudyDirection
 from optuna.trial import TrialState, create_trial
 
+from search.json_files import create_json
 from search.layout import trial_folder
 from search.spec import TrialSpec
-from search.study import init_study, load_study, make_sampler, open_storage, slots_left
+from search.study import init_study, load_study, make_sampler, open_storage, slots_left, uses_slot
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 # Phase A of RQ-KMeans: 2 × 2 = 4 points, enqueued in this order
@@ -31,14 +32,12 @@ def quiet_optuna():
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
-def _sid_source(folder, spec=SOURCE, status="complete", semids=True):
-    # a trial folder as the runner leaves it: the head (spec, context) first, the outcome at the end; of the outcome
-    # only its status matters here. status None: the outcome is not written yet
+def _sid_source(folder, spec=SOURCE, semids=True):
+    # a complete trial folder as the runner leaves it: the head (spec, context), then the outcome
     folder.mkdir(parents=True)
-    trial = {"spec": spec.to_json(), "context": {}}
-    if status is not None:
-        trial["outcome"] = {"status": status}
-    folder.joinpath("trial.json").write_text(json.dumps(trial))
+    outcome = {"status": "complete", "value": 0.05, "failure_class": None, "error": None,
+               "timings": {"quantizer_seconds": 10, "recommender_seconds": 20, "test_seconds": None}}
+    create_json(folder / "trial.json", {"spec": spec.to_json(), "context": {}, "outcome": outcome})
     if semids:
         folder.joinpath("semids.pt").touch()
     return folder
@@ -151,41 +150,8 @@ def test_semids_from_is_given_exactly_for_phase_b(tmp_path, phase, semids_from):
         init_study(tmp_path, "toys", phase, "rqvae", 20, semids_from=semids_from)
 
 
-# a trial that has not completed may have written no SIDs, or SIDs of a broken quantizer
-@pytest.mark.parametrize("status, shown", [(None, "not written"), ("failed", "failed")])
-def test_a_phase_b_study_takes_only_a_complete_trial_as_sid_source(tmp_path, status, shown):
-    source = _sid_source(tmp_path / "toys/A-rqvae/trial_0003", status=status)
-
-    with pytest.raises(ValueError, match=f"is no complete trial: its outcome is {shown}$"):
-        init_study(tmp_path, "toys", "B", "rqvae", 20, semids_from=source)
-
-
-# source trial (study toys / rqvae)        | why refused
-# Phase A of rqkmeans                      | another quantizer's SIDs, trained on without an error
-# Phase A of beauty                        | another dataset's SIDs
-# confirm rerun of the rqvae trial         | SIDs of a rerun seed, not of the trial; its finals fail later
-# Phase B trial                            | a recommender trial: its SIDs are another trial's
-# Phase A trial that took another's SIDs   | the same, inside Phase A
-@pytest.mark.parametrize("changes", [
-    {"quantizer": "rqkmeans"},
-    {"dataset": "beauty"},
-    {"phase": "confirm"},
-    {"phase": "B", "semids_from": "/search/toys/A-rqvae/trial_0001", "quantizer_overrides": {}},
-    {"semids_from": "/search/toys/A-rqvae/trial_0001", "quantizer_overrides": {}},
-])
-def test_a_phase_b_study_takes_only_a_phase_a_trial_of_its_dataset_and_quantizer_as_sid_source(tmp_path, changes):
-    source = _sid_source(tmp_path / "trial_0003", dataclasses.replace(SOURCE, **changes))
-
-    with pytest.raises(ValueError, match="is no Phase A trial of toys / rqvae$"):
-        init_study(tmp_path, "toys", "B", "rqvae", 20, semids_from=source)
-
-
-def test_a_phase_b_study_takes_only_a_trial_folder_as_sid_source(tmp_path):
-    with pytest.raises(ValueError, match="is no trial folder: it holds no trial.json"):
-        init_study(tmp_path, "toys", "B", "rqvae", 20, semids_from=tmp_path / "trial_0003")
-
-
-def test_a_phase_b_study_needs_the_sids_of_its_source(tmp_path):
+def test_a_phase_b_study_refuses_an_unusable_sid_source(tmp_path):
+    # the check itself (wrong cell, not complete, no SIDs) is the rerun queue's too: tests for search/trial_files.py
     source = _sid_source(tmp_path / "toys/A-rqvae/trial_0003", semids=False)
 
     with pytest.raises(ValueError, match="holds no semids.pt"):
@@ -264,42 +230,43 @@ def _running(study, root, beat_age):
     (folder / "heartbeat").write_text(json.dumps({"time": (NOW - beat_age).isoformat()}))
 
 
-# trial (budget 3)                 | slots left | why
-# COMPLETE                         | 2          | a run with a result
-# PRUNED                           | 2          | a run with a partial result
-# FAIL, failure "infeasible"       | 2          | deterministic: a retry would fail again, so the config counts as tried
-# FAIL, failure "crash"            | 3          | retried by the worker
-# FAIL, no failure (reaper's)      | 3          | retried by the reaper
-@pytest.mark.parametrize("state, user_attrs, slots", [
-    (TrialState.COMPLETE, {}, 2),
-    (TrialState.PRUNED, {}, 2),
-    (TrialState.FAIL, {"failure": "infeasible"}, 2),
-    (TrialState.FAIL, {"failure": "crash"}, 3),
-    (TrialState.FAIL, {}, 3),
+# trial                       | uses a slot | why
+# COMPLETE                    | yes         | a run with a result
+# PRUNED                      | yes         | a run with a partial result (no study prunes; counted should one)
+# FAIL, failure "infeasible"  | yes         | deterministic: a retry would fail again, so the config counts as tried
+# FAIL, failure "crash"       | no          | retried by the worker
+# FAIL, no failure (reaper's) | no          | retried by the reaper
+# WAITING                     | no          | an enqueued retry or reference must still run when the rest is used up
+@pytest.mark.parametrize("state, user_attrs, uses", [
+    (TrialState.COMPLETE, {}, True),
+    (TrialState.PRUNED, {}, True),
+    (TrialState.FAIL, {"failure": "infeasible"}, True),
+    (TrialState.FAIL, {"failure": "crash"}, False),
+    (TrialState.FAIL, {}, False),
+    (TrialState.WAITING, {}, False),
 ])
-def test_a_finished_trial_takes_a_slot_only_if_it_used_up_its_config(tmp_path, state, user_attrs, slots):
-    study = _study(3)
-    study.add_trial(create_trial(state=state, value=0.1 if state == TrialState.COMPLETE else None,
-                                 user_attrs=user_attrs))
+def test_a_trial_that_is_not_running_uses_a_slot_only_if_it_used_up_its_config(tmp_path, state, user_attrs, uses):
+    trial = create_trial(state=state, value=0.1 if state == TrialState.COMPLETE else None, user_attrs=user_attrs)
 
-    assert slots_left(study, tmp_path, NOW) == slots
+    assert uses_slot(trial, tmp_path, NOW) == uses
 
 
-# heartbeat age | slots left (budget 3) | why
-# 1 min         | 2                     | its worker lives
-# 16 min        | 3                     | older than the 15 min grace: a zombie must not block the budget
-@pytest.mark.parametrize("beat_age, slots", [(timedelta(minutes=1), 2), (timedelta(minutes=16), 3)])
-def test_a_running_trial_takes_a_slot_while_its_worker_lives(tmp_path, beat_age, slots):
+# heartbeat age | uses a slot | why
+# 1 min         | yes         | its worker lives
+# 16 min        | no          | older than the 15 min grace: a zombie must not block the budget
+@pytest.mark.parametrize("beat_age, uses", [(timedelta(minutes=1), True), (timedelta(minutes=16), False)])
+def test_a_running_trial_uses_a_slot_while_its_worker_lives(tmp_path, beat_age, uses):
     study = _study(3)
     _running(study, tmp_path, beat_age)
 
-    assert slots_left(study, tmp_path, NOW) == slots
+    assert uses_slot(study.trials[0], tmp_path / study.study_name, NOW) == uses
 
 
-def test_a_waiting_trial_takes_no_slot(tmp_path):
-    # an enqueued retry or reference must still be run when the budget is otherwise used up
+def test_slots_left_reads_the_heartbeats_in_the_study_folder(tmp_path):
+    # the trial folders lie under root / study name. A zombie (beat 16 min old) frees its slot: 3. Read elsewhere, no
+    # beat is found and the trial is judged by its start, the wall clock after NOW, so it would count as live: 2
     study = _study(3)
-    study.enqueue_trial({"lr": 0.1})
+    _running(study, tmp_path, timedelta(minutes=16))
 
     assert slots_left(study, tmp_path, NOW) == 3
 
@@ -326,6 +293,12 @@ def test_slots_left_refuses_a_naive_now(tmp_path):
     # heartbeats are UTC with an offset: a naive time would fail only at the first running trial, hours later
     with pytest.raises(ValueError, match="now must be timezone-aware"):
         slots_left(_study(3), tmp_path, datetime(2026, 11, 30, 12, 0))
+
+
+def test_uses_slot_refuses_a_naive_now_also_for_a_finished_trial(tmp_path):
+    # the worker's guard calls it on its own; a naive time must fail at once, not at the first running trial
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        uses_slot(create_trial(state=TrialState.COMPLETE, value=0.1), tmp_path, datetime(2026, 11, 30, 12, 0))
 
 
 def test_a_study_without_a_budget_has_no_slot(tmp_path):

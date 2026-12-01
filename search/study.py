@@ -18,12 +18,12 @@ from optuna.pruners import NopPruner
 from optuna.samplers import TPESampler
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
-from optuna.trial import TrialState
+from optuna.trial import FrozenTrial, TrialState
 
-from search.json_files import read_json
+from search.heartbeat import require_aware
 from search.layout import JOURNAL, study_dir, study_name, trial_folder
 from search.reaper import is_stale
-from search.spec import TrialSpec
+from search.trial_files import FAILURE_ATTR, INFEASIBLE, sid_source
 
 
 def open_storage(folder: str | Path) -> JournalStorage:
@@ -64,7 +64,7 @@ def init_study(root: str | Path, dataset: str, phase: str, quantizer: str, budge
     else:
         first = [reference] if reference is not None else []
     if semids_from is not None:
-        _check_sid_source(Path(semids_from), dataset, quantizer)
+        sid_source(semids_from, dataset, quantizer)
     folder = study_dir(root, dataset, phase, quantizer)
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -83,23 +83,6 @@ def init_study(root: str | Path, dataset: str, phase: str, quantizer: str, budge
     return study
 
 
-def _check_sid_source(folder: Path, dataset: str, quantizer: str) -> None:
-    # SIDs of another quantizer, dataset or a rerun would be trained on without an error, and an unfinished trial was
-    # never a candidate; without semids.pt every trial of the study would fail, each only after its retries
-    trial = read_json(folder / "trial.json")
-    if trial is None:
-        raise ValueError(f"semids_from {folder} is no trial folder: it holds no trial.json")
-    spec = TrialSpec.from_json(trial["spec"])
-    if (spec.phase, spec.semids_from, spec.dataset, spec.quantizer) != ("A", None, dataset, quantizer):
-        raise ValueError(f"semids_from {folder} is no Phase A trial of {dataset} / {quantizer}")
-    outcome = trial.get("outcome")
-    if outcome is None or outcome["status"] != "complete":
-        raise ValueError(f"semids_from {folder} is no complete trial: its outcome is "
-                         f"{outcome['status'] if outcome else 'not written'}")
-    if not (folder / "semids.pt").exists():
-        raise ValueError(f"semids_from {folder} holds no semids.pt")
-
-
 def load_study(root: str | Path, dataset: str, phase: str, quantizer: str) -> optuna.Study:
     return optuna.load_study(study_name=study_name(dataset, phase, quantizer),
                              storage=open_storage(study_dir(root, dataset, phase, quantizer)),
@@ -108,23 +91,32 @@ def load_study(root: str | Path, dataset: str, phase: str, quantizer: str) -> op
 
 def slots_left(study: optuna.Study, root: str | Path, now: datetime) -> int:
     """The budget (study user attr) minus the trials that count toward it; negative after an overshoot."""
-    if now.tzinfo is None:
-        raise ValueError("now must be timezone-aware")  # heartbeats are UTC with an offset
+    require_aware(now)
     folder = Path(root) / study.study_name  # the study name is its folder relative to the search root
     attrs = study.user_attrs
     budget = attrs.get("budget")
     if budget is None:
         return 0  # init has not finished enqueuing
     trials = study.get_trials(deepcopy=False)
-    used = 0
-    for trial in trials:
-        if trial.state in (TrialState.COMPLETE, TrialState.PRUNED):
-            used += 1
-        elif trial.state == TrialState.FAIL and trial.user_attrs.get("failure") == "infeasible":
-            used += 1  # a deterministic failure: a retry would fail again, so it counts as a tried config
-        elif trial.state == TrialState.RUNNING and not is_stale(trial_folder(folder, trial.number), trial, now):
-            used += 1
+    used = sum(uses_slot(trial, folder, now) for trial in trials)
     if "grid_points" in attrs:
         # a crash with no retry left frees a slot, but a trial beyond the enqueued points would repeat one
         return min(budget - used, sum(trial.state == TrialState.WAITING for trial in trials))
     return budget - used
+
+
+def uses_slot(trial: FrozenTrial, folder: str | Path, now: datetime) -> bool:
+    """
+    Whether `trial` of the study in `folder` counts toward its budget; the one rule for `slots_left` and, once it is
+    built, the worker's over-budget guard.
+    """
+    require_aware(now)
+    if trial.state in (TrialState.COMPLETE, TrialState.PRUNED):  # no study prunes; a pruned trial would count too
+        return True
+    if trial.state == TrialState.FAIL:
+        # a deterministic failure: a retry would fail again, so it counts as a tried config; a crash or a dead
+        # worker is retried and does not count
+        return trial.user_attrs.get(FAILURE_ATTR) == INFEASIBLE
+    if trial.state == TrialState.RUNNING:
+        return not is_stale(trial_folder(folder, trial.number), trial, now)
+    return False  # WAITING: enqueued, not started

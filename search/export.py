@@ -15,9 +15,9 @@ import pandas as pd
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 
-from search.json_files import read_json
-from search.layout import JOURNAL, study_parts, trial_folder, trial_number
+from search.layout import JOURNAL, REAP_MARK, study_parts, trial_folder, trial_number
 from search.queue import KINDS, job_status, list_jobs, read_job
+from search.trial_files import COMPLETE, outcome_of, read_trial
 
 JOURNAL_ATTRS = ("number", "value", "datetime_start", "datetime_complete", "params", "user_attrs", "state")
 FOLDER_COLUMNS = ["outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "host",
@@ -54,7 +54,7 @@ def _job_row(job: Path, dataset: str, kind: str, now: datetime) -> dict:
     spec, require_gpu = read_job(job)
     source = Path(spec.source["from"])
     status = job_status(job, now)
-    outcome = status.trial.get("outcome") if status.trial else None
+    outcome = outcome_of(status.trial)
     return {"dataset": dataset, "kind": kind, "source_study": source.parent.name,
             "source_number": trial_number(source), "seed": spec.recommender_seed, "require_gpu": require_gpu,
             "state": status.state, "attempts": status.attempts, "value": outcome["value"] if outcome else None,
@@ -91,17 +91,17 @@ def _study_rows(study_dir: Path, attr_types: dict[str, set[type]]) -> list[dict]
     rows = []
     for row in trials.to_dict("records"):
         folder = trial_folder(study_dir, row["number"])
-        trial = read_json(folder / "trial.json")
+        trial = read_trial(folder)
         if row["state"] == "COMPLETE":
             _check_complete(folder, trial, row["value"])
         rows.append({"dataset": dataset, "study": study_dir.name, "phase": phase,
-                     "quantizer": quantizer, **row, **_folder_columns(trial), "reaped": (folder / "reaped").exists()})
+                     "quantizer": quantizer, **row, **_folder_columns(trial), "reaped": (folder / REAP_MARK).exists()})
     return rows
 
 
 def _check_complete(folder: Path, trial: dict | None, value: float) -> None:
-    outcome = trial.get("outcome") if trial else None
-    if outcome is None or outcome["status"] != "complete" or outcome["value"] != value:
+    outcome = outcome_of(trial)
+    if outcome is None or outcome["status"] != COMPLETE or outcome["value"] != value:
         raise ValueError(f"{folder} does not hold the complete run Optuna recorded with value {value}; "
                          f"its outcome is {outcome}")
 
@@ -114,7 +114,7 @@ def _folder_columns(trial: dict | None) -> dict:
     context = trial["context"]  # card and code keys as run_context writes them
     columns.update(host=context["host"], gpu_name=context["gpu_name"], compile=context["compile"],
                    git_commit=context["git_commit"], git_clean=context["git_status"] == [])
-    outcome = trial.get("outcome")
+    outcome = outcome_of(trial)
     if outcome is not None:
         columns.update(outcome_status=outcome["status"], failure_class=outcome["failure_class"],
                        error=outcome["error"], quantizer_seconds=outcome["timings"]["quantizer_seconds"],

@@ -5,13 +5,13 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, call
 
 import pytest
 
 from search import heartbeat, json_files
-from search.heartbeat import Heartbeat
+from search.heartbeat import GRACE, Heartbeat, alive, read_stamp, stamp
 
 T0 = datetime(2026, 11, 24, 10, 0, 0, tzinfo=timezone.utc)
 
@@ -87,3 +87,39 @@ def test_an_exception_in_the_block_propagates_and_stops_the_thread(tmp_path, wri
             raise RuntimeError("boom")
 
     assert _heartbeat_threads() == []
+
+
+def test_a_beat_is_read_back_as_the_time_it_was_written(tmp_path, writes):
+    # writer and reader of the file in one module, so the reaper and the rerun queue read what the runner wrote
+    with Heartbeat(tmp_path / "heartbeat", interval_s=3600):
+        pass
+
+    assert read_stamp(tmp_path / "heartbeat") == T0
+
+
+# last beat      | fallback (start or claim) | alive | why
+# GRACE ago      | now                       | yes   | the grace is inclusive
+# GRACE + 1 s    | now                       | no    | once a beat is written, it decides, not the fallback
+# none           | GRACE ago                 | yes   | before the first beat, the fallback stands in for it
+# none           | GRACE + 1 s ago           | no    | a worker that died before its first beat
+SECOND = timedelta(seconds=1)
+
+
+@pytest.mark.parametrize("beat_age, fallback_age, expected", [
+    (GRACE, timedelta(0), True),
+    (GRACE + SECOND, timedelta(0), False),
+    (None, GRACE, True),
+    (None, GRACE + SECOND, False),
+])
+def test_a_run_is_alive_while_its_last_sign_of_life_is_at_most_the_grace_old(tmp_path, beat_age, fallback_age,
+                                                                               expected):
+    # the one rule for the reaper (fallback: the trial's start) and the rerun queue (fallback: the claim)
+    if beat_age is not None:
+        json_files.replace_json(tmp_path / "heartbeat", stamp(T0 - beat_age))
+
+    assert alive(tmp_path, T0 - fallback_age, T0) == expected
+
+
+def test_alive_refuses_a_naive_now(tmp_path):
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        alive(tmp_path, T0, T0.replace(tzinfo=None))

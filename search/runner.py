@@ -25,20 +25,12 @@ from generate_semids import CollisionOverflowError
 from search import stages
 from search.heartbeat import Heartbeat
 from search.json_files import create_json, replace_json
+from search.layout import HEARTBEAT, TRIAL_JSON
 from search.reporter import ValidationReporter, objective_value, read_records
 from search.spec import TrialSpec
+from search.trial_files import COMPLETE, CRASH, FAILED, INFEASIBLE, REAPED, TrialOutcome
 
 logger = logging.getLogger(__name__)
-
-
-@dataclasses.dataclass(frozen=True)
-class TrialOutcome:
-    status: str                # "complete" | "failed"
-    value: float | None        # the objective value; None unless complete
-    failure_class: str | None  # None | "infeasible" | "reaped" | "crash"
-    error: str | None          # "<exception type>: <message>", or None
-    timings: dict              # quantizer_seconds, recommender_seconds, test_seconds; None for a stage that did
-                               # not finish
 
 
 def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | None, *, compile: bool,
@@ -49,7 +41,7 @@ def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | None, *
     """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    trial_json = folder / "trial.json"
+    trial_json = folder / TRIAL_JSON
     head = {"spec": spec.to_json(), "context": context}
     create_json(trial_json, head)  # a used folder fails here, before any stage
 
@@ -58,14 +50,14 @@ def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | None, *
     logging.getLogger().addHandler(handler)
     timings = {"quantizer_seconds": None, "recommender_seconds": None, "test_seconds": None}
     try:
-        with Heartbeat(folder / "heartbeat"):
+        with Heartbeat(folder / HEARTBEAT):
             try:
                 value = _run_stages(spec, folder, trial, compile, timings)
-                outcome = TrialOutcome("complete", value, None, None, dict(timings))
+                outcome = TrialOutcome(COMPLETE, value, None, None, dict(timings))
             except Exception as error:
                 logger.exception("trial failed")
                 failure_class = _failure_class(error)
-                outcome = TrialOutcome("failed", None, failure_class, f"{type(error).__name__}: {error}",
+                outcome = TrialOutcome(FAILED, None, failure_class, f"{type(error).__name__}: {error}",
                                        dict(timings))
             replace_json(trial_json, {**head, "outcome": dataclasses.asdict(outcome)})
             return outcome
@@ -77,10 +69,10 @@ def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | None, *
 
 def _failure_class(error: Exception) -> str:
     if isinstance(error, CollisionOverflowError):
-        return "infeasible"
+        return INFEASIBLE
     if isinstance(error, UpdateFinishedTrialError):  # raised by trial.report after the reaper's FAIL
-        return "reaped"
-    return "crash"
+        return REAPED
+    return CRASH
 
 
 def _run_stages(spec: TrialSpec, folder: Path, trial, compile: bool, timings: dict) -> float:

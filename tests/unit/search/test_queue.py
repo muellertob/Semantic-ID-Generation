@@ -18,7 +18,7 @@ from search.spec import TrialSpec
 # Two search trials of one cell (Toys, RQ-VAE):
 # | trial                 | phase | quantizer overrides Q | recommender overrides | seeds | semids_from    |
 # |-----------------------|-------|-----------------------|-----------------------|-------|----------------|
-# | A-rqvae/trial_0007    | A     | {lr: 3e-4, beta: 0.25}| {}                    | 42/42 | None           |
+# | A-rqvae/trial_0007    | A     | {lr: 3e-4, beta: 0.25}| {}                    | 42/42 | None (fits it) |
 # | B-rqvae/trial_0012    | B     | {}                    | R {lr: 1e-3, wd: 1e-4}| 42/42 | the A trial    |
 Q = {"train.lr": 3e-4, "train.beta": 0.25}
 R = {"training.learning_rate": 1e-3, "training.weight_decay": 1e-4}
@@ -41,7 +41,9 @@ def _trial(folder, spec, outcome=COMPLETE):
 
 @pytest.fixture
 def a_trial(tmp_path):
-    return _trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A)
+    folder = _trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A)
+    (folder / "semids.pt").touch()  # the SIDs it fitted, which the B trial trains on
+    return folder
 
 
 @pytest.fixture
@@ -106,6 +108,25 @@ def test_a_phase_b_final_refuses_sids_that_are_not_from_a_phase_a_trial_of_its_c
 
     with pytest.raises(ValueError, match=rf"{other} is no Phase A trial of toys / rqvae"):
         final_spec(b_trial, 1)
+
+
+@pytest.mark.parametrize("kind", ["confirm", "final"])
+def test_a_phase_b_rerun_refuses_a_sid_source_without_its_sids(tmp_path, a_trial, b_trial, kind):
+    # the same check as at init: a confirm would train on missing SIDs, failing only after its retries
+    (a_trial / "semids.pt").unlink()
+
+    with pytest.raises(ValueError, match="holds no semids.pt"):
+        queue_reruns(b_trial, kind, [7])
+    assert _queued(tmp_path) == []
+
+
+def test_a_rerun_from_a_folder_without_trial_json_is_refused_by_name(tmp_path):
+    # the same message as init gives, instead of a bare FileNotFoundError
+    folder = tmp_path / "toys" / "A-rqvae" / "trial_0007"
+    folder.mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="is no trial folder: it holds no trial.json"):
+        queue_reruns(folder, "confirm", [7])
 
 
 @pytest.mark.parametrize("outcome, shown", [

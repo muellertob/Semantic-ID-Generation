@@ -2,9 +2,10 @@
 The GPU a worker runs on and what follows from it, read once when the worker starts.
 
 The worker does not choose its GPU: CUDA_VISIBLE_DEVICES, set when it is launched, does. From the visible card follows
-whether torch.compile is on, and with it the order in which the worker takes work: only compiled workers take
-confirmation and final runs, so the candidates of a cell are compared under the same numerics. Every trial.json
-records the run context: host, card, versions and the git state of the code.
+whether torch.compile is on, and with it the order in which the worker takes work: only compiled workers are to take
+confirmation and final runs, so the candidates of a cell are compared under the same numerics (the worker is to
+enforce this; the rerun queue itself filters only by the required card). Every trial.json records the run context:
+host, card, versions and the git state of the code.
 """
 import os
 import socket

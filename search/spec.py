@@ -27,7 +27,8 @@ class TrialSpec:
     semids_from: trial folder whose semids.pt the recommender uses, or None to fit the quantizer.
     max_steps: recommender step budget.
     run_test: run the test set after training (reruns only).
-    source: provenance, e.g. {"study": ..., "trial_number": ..., "retry_of": ...}; keys are free.
+    source: provenance, keys are free; the rerun queue writes {"from": <trial folder>} and, for the final run of a
+        Phase B trial, "quantizer_from": <its Phase A trial folder>.
     """
     dataset: str
     quantizer: str

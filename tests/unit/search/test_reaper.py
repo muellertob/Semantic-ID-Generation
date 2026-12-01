@@ -214,9 +214,12 @@ def test_a_tell_that_finds_the_trial_finished_does_not_stop_the_reaper(study, tm
     assert _states(study) == [TrialState.RUNNING]
 
 
-def test_a_now_without_time_zone_is_rejected(study, tmp_path):
-    # it would be read as local time without a heartbeat and fail only with one
-    _running(study, {"x": 0.3})
+@pytest.mark.parametrize("running", [True, False])
+def test_a_now_without_time_zone_is_rejected(study, tmp_path, running):
+    # it would be read as local time without a heartbeat and fail only with one; refused also while nothing runs,
+    # so a worker's bad clock shows at its first reap, not hours later
+    if running:
+        _running(study, {"x": 0.3})
 
     with pytest.raises(ValueError, match="timezone-aware"):
         reap(study, tmp_path, datetime(2026, 11, 24, 12, 0, 0))

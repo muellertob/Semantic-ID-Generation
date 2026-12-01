@@ -10,6 +10,9 @@ from pathlib import Path
 
 
 JOURNAL = "journal.log"  # the Optuna journal of a study, in its study folder
+TRIAL_JSON = "trial.json"  # what a run folder ran and, once it ended, its outcome
+HEARTBEAT = "heartbeat"  # in a run folder, rewritten while the run lives
+REAP_MARK = "reaped"  # in a trial folder, created by the one reaper that ends the trial
 
 
 def study_name(dataset: str, phase: str, quantizer: str) -> str:
@@ -59,3 +62,13 @@ def rerun_folder(job: str | Path, attempt: int) -> Path:
     candidate, seed = match.groups()
     name = f"seed_{seed}" if attempt == 0 else f"seed_{seed}-retry{attempt}"
     return job.parent.parent.parent / "rerun" / job.parent.name / candidate / name
+
+
+def claim_path(job: str | Path, attempt: int) -> Path:
+    """<job without .json>.claim-<n>: taking attempt n of a rerun job."""
+    return Path(job).with_suffix(f".claim-{attempt}")
+
+
+def release_path(job: str | Path, attempt: int) -> Path:
+    """<job without .json>.release-<n>: freeing attempt n after a crash or a dead worker."""
+    return Path(job).with_suffix(f".release-{attempt}")

@@ -10,6 +10,7 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState, create_trial
 
+from search.card import CardInfo, run_context
 from search.export import rerun_table, trial_table
 from search.json_files import create_json
 from search.queue import claim_next, queue_reruns, release
@@ -17,11 +18,10 @@ from search.spec import TrialSpec
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 GPU = "NVIDIA GeForce RTX 3090"
-# a trial.json context as the worker writes it (run_context); the export takes host, card, compile and git from it
-CONTEXT = {"host": "gpu1", "gpu_name": GPU, "gpu_uuid": "GPU-1", "gpu_capability": "8.6",
-           "cuda_visible_devices": "0", "compile": True, "torch_version": "2.12.1", "optuna_version": "5.1.0",
-           "git_commit": "abc123", "git_status": []}
-CARD = {"host": "gpu1", "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}
+# a trial.json context as the worker writes it; the export takes host, card, compile and git from it
+CONTEXT = run_context(CardInfo(GPU, "GPU-1", (8, 6)), True, {"git_commit": "abc123", "git_status": []})
+HOST = CONTEXT["host"]  # this machine's name
+CARD = {"host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}
 SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 0.01},
                    recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
                    max_steps=100_000, run_test=False, source={})
@@ -96,7 +96,7 @@ def test_a_complete_trial_is_one_row_with_its_journal_and_folder_columns(tmp_pat
           "state": "COMPLETE", "value": 0.45, "datetime_start": trial.datetime_start,
           "datetime_complete": trial.datetime_complete, "params_lr": 0.01, "outcome_status": "complete",
           "failure_class": None, "error": None, "quantizer_seconds": 600.0, "recommender_seconds": 3600.0,
-          "host": "gpu1", "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True,
+          "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True,
           "reaped": False}])
 
 
@@ -302,7 +302,7 @@ def test_a_done_rerun_job_is_one_row_with_its_attempt_folder_columns(tmp_path, f
         [{"dataset": "toys", "kind": "final", "source_study": "A-rqvae", "source_number": 7, "seed": 7,
           "require_gpu": GPU, "state": "done", "attempts": 1, "value": 0.43, "outcome_status": "complete",
           "failure_class": None, "error": None, "quantizer_seconds": 600.0, "recommender_seconds": 3600.0,
-          "host": "gpu1", "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}])
+          "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}])
 
 
 def _three_crashes(root):
@@ -339,6 +339,7 @@ def test_rerun_rows_are_sorted_by_seed_as_a_number(tmp_path):
 
 def test_the_source_of_a_phase_b_confirm_is_the_b_trial_not_its_sids(tmp_path):
     a_trial = _source(tmp_path, "A-rqvae", 7, SPEC_A)
+    (a_trial / "semids.pt").touch()  # the SIDs the B trial trained on
     spec_b = dataclasses.replace(SPEC_A, phase="B", quantizer_overrides={}, semids_from=str(a_trial))
     queue_reruns(_source(tmp_path, "B-rqvae", 3, spec_b), "confirm", [7])
 
