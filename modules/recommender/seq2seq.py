@@ -82,9 +82,29 @@ class TigerSeq2Seq(nn.Module):
         # will be set via set_codebooks()
         self.register_buffer('codebooks', None)
         
-        # trie buffers
-        self.register_buffer('trie_transitions', None) # [Nodes, Vocab] -> Next Node
-        self.register_buffer('trie_masks', None)       # [Nodes, Vocab] -> Allowed Logit Mask
+        # trie buffers: not part of the state dict, because set_codebooks() rebuilds them from the SIDs
+        self.register_buffer('trie_transitions', None, persistent=False) # [Nodes, Vocab] -> Next Node
+        self.register_buffer('trie_masks', None, persistent=False)       # [Nodes, Vocab] -> Allowed Logit Mask
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        """
+        Loads checkpoints saved before the trie left the state dict, and refuses a checkpoint whose
+        Semantic IDs differ from the ones set via set_codebooks(), since the trie is built from the latter.
+        """
+        # older checkpoints still hold the trie; it is rebuilt by set_codebooks(), so the stored copy is dropped
+        state_dict.pop(prefix + 'trie_transitions', None)
+        state_dict.pop(prefix + 'trie_masks', None)
+
+        saved_codebooks = state_dict.get(prefix + 'codebooks')
+        if self.codebooks is not None and saved_codebooks is not None:
+            if not torch.equal(saved_codebooks.to(self.codebooks.device), self.codebooks):
+                error_msgs.append(
+                    f"The checkpoint's codebooks (shape {tuple(saved_codebooks.shape)}) differ from the Semantic IDs "
+                    f"set via set_codebooks() (shape {tuple(self.codebooks.shape)}): constrained decoding would use a "
+                    f"trie that does not match the trained model. Load the semids file the model was trained on."
+                )
+
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def build_trie(self, codebooks):
         """
@@ -135,10 +155,10 @@ class TigerSeq2Seq(nn.Module):
                     transition_tensor[i, token] = child_idx
                     mask_tensor[i, token] = True
                     
-        # register buffers (will be saved alongside parameters and moved to device with the model)
+        # register buffers (moved to device with the model, but not saved in the state dict)
         device = self.item_offsets.device
-        self.register_buffer('trie_transitions', transition_tensor.to(device=device))
-        self.register_buffer('trie_masks', mask_tensor.to(device=device))
+        self.register_buffer('trie_transitions', transition_tensor.to(device=device), persistent=False)
+        self.register_buffer('trie_masks', mask_tensor.to(device=device), persistent=False)
 
     def set_codebooks(self, codebooks):
         """

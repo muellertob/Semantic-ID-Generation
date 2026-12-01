@@ -1,6 +1,7 @@
 """
 Unit tests for modules/recommender/seq2seq.py: the value-range check of set_codebooks, the
-decoder cache of beam_search and the user tokens (switched off with user_tokens=0).
+decoder cache of beam_search, the user tokens (switched off with user_tokens=0) and the
+checkpoint round trip without the trie.
 """
 from unittest.mock import Mock, patch
 
@@ -165,3 +166,56 @@ def test_negative_number_of_user_tokens_is_rejected():
 def test_user_tokens_are_off_by_default():
     # a config without the key must not switch user tokens on
     assert tiny_model().user_vocab_size == 0
+
+
+# Checkpoint round trip. The trie is left out of the state dict and rebuilt by set_codebooks(),
+# so every loader calls set_codebooks() before load_state_dict(). Fixtures use BRANCHING_ITEMS:
+#
+#   checkpoint                                  loaded into a model with BRANCHING_ITEMS
+#   state dict of the current code              has no key trie_transitions / trie_masks;
+#                                               loads, decodes as before saving
+#   + trie_transitions, trie_masks (old code)   loads under strict loading
+#   codebooks with item 5 = [1, 2, 0, 2]        refused: its trie would not match the model
+#   (BRANCHING_ITEMS has [1, 2, 0, 1]: only the collision code differs)
+def model_with_items(seed):
+    torch.manual_seed(seed)
+    model = TigerSeq2Seq(codebook_layers=3, codebook_size=4, d_model=16, d_kv=8, d_ff=32, num_layers=2, num_heads=2).eval()
+    model.set_codebooks(torch.tensor(BRANCHING_ITEMS))
+    return model
+
+
+def test_state_dict_leaves_out_the_trie():
+    keys = model_with_items(seed=0).state_dict().keys()
+
+    assert {"trie_transitions", "trie_masks"} & set(keys) == set()
+
+
+def test_beam_search_after_loading_a_saved_model_equals_beam_search_before_saving(tmp_path):
+    saved = model_with_items(seed=0)
+    history = torch.tensor(BRANCHING_ITEMS)[torch.tensor([[2, 4], [0, 3], [5, 1]])]
+    # beam size 3 < 6 items: the trie decides which prefixes survive
+    before = saved.beam_search(history, beam_size=3)
+    torch.save(saved.state_dict(), tmp_path / "model.pt")
+
+    # other initial weights, so only the loaded state can reproduce the ranking
+    loaded = model_with_items(seed=1)
+    loaded.load_state_dict(torch.load(tmp_path / "model.pt"))
+
+    assert loaded.beam_search(history, beam_size=3).tolist() == before.tolist()
+
+
+def test_checkpoint_of_the_old_code_with_the_trie_loads_strictly():
+    old = model_with_items(seed=0)
+    old_state = {**old.state_dict(), "trie_transitions": old.trie_transitions, "trie_masks": old.trie_masks}
+
+    result = model_with_items(seed=1).load_state_dict(old_state)
+
+    assert (result.missing_keys, result.unexpected_keys) == ([], [])
+
+
+def test_checkpoint_with_other_semantic_ids_than_the_set_codebooks_is_refused():
+    other = TigerSeq2Seq(codebook_layers=3, codebook_size=4, d_model=16, d_kv=8, d_ff=32, num_layers=2, num_heads=2)
+    other.set_codebooks(torch.tensor(BRANCHING_ITEMS[:5] + [[1, 2, 0, 2]]))
+
+    with pytest.raises(RuntimeError, match="checkpoint's codebooks .* differ from the Semantic IDs"):
+        model_with_items(seed=0).load_state_dict(other.state_dict())
