@@ -1,0 +1,29 @@
+# RQ-VAE with the decided Stage-1 defaults (TIGER's summed loss with beta 0.25, every level's commitment term,
+# Adagrad lr 1e-2, 20k epochs); the reference trial of the RQ-VAE search.
+data:
+  batch_size: 1024
+  input_normalization: "none"     # none | center | center_l2 | std_l2
+  split: "train"
+
+model:
+  quantizer_type: "rqvae"
+  input_dimension: 768
+  hidden_dimensions: [512, 256, 128]
+  latent_dimension: 32            # TIGER 32, GRID 64
+  codebook_layers: 3
+  codebook_size: 256
+  beta: 0.25                      # TIGER's printed beta on the loss summed over dimensions
+  commit_all_levels: True         # every level's commitment term reaches the encoder
+  quantization_method: "ste"
+  distance_method: "l2"
+  normalize_inputs: True          # model-internal input normalization (BatchNorm + L2 norm)
+
+train:
+  optimizer: "adagrad"
+  learning_rate: 1e-2
+  weight_decay: 0
+  num_epochs: 20000               # TIGER's Stage-1 length
+  use_lr_scheduler: False
+
+general:
+  sid_type: "RQ-VAE"

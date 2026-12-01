@@ -1,0 +1,4 @@
+# Codes per level the recommender embeds for FSQ and RFSQ: 288 = 8*6*6, the largest grid, kept for every grid
+# (decoding is restricted to existing SIDs, so unused codes are never predicted).
+seq2seq:
+  codebook_size: 288

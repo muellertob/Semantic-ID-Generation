@@ -1,5 +1,5 @@
 """
-Tests for search/stages.py: each stage gets the base config plus the spec's overrides plus the driver's keys
+Tests for search/stages.py: each stage gets its merged config parts plus the spec's overrides plus the driver's keys
 (seed, paths, compile, W&B names) of that stage, the recommender and the test read the right SIDs, the stage
 functions are called with those configs, and a stage that leaves no meta file is an error. The stage functions are
 mocked; each mock writes the meta file the real function writes to general.meta_json.
@@ -13,9 +13,10 @@ import pytest
 from omegaconf import OmegaConf
 
 from search import stages
+from search.config_io import write_resolved_config
 from search.spec import TrialSpec
 
-# Quantizer base used for every quantizer in these tests (patched into BASE_CONFIGS):
+# Quantizer base used for every quantizer in these tests (patched in as its only config part):
 # | key                | base  | after quantizer() with SPEC and compile=False                       |
 # |--------------------|-------|---------------------------------------------------------------------|
 # | model.beta         | 6.0   | 0.25 (spec override)                                                |
@@ -41,7 +42,7 @@ SPEC = TrialSpec(
     quantizer_seed=42, recommender_seed=7, semids_from=None, max_steps=100_000, run_test=False,
     source={"study": "toys.A.rqvae", "trial_number": 7, "retry_of": None},
 )
-# Recommender base (patched into BASE_CONFIGS):
+# Recommender base (patched in as its only config part):
 # | key                           | base  | after recommender_config() with SPEC and compile=False           |
 # |-------------------------------|-------|-------------------------------------------------------------------|
 # | seq2seq.dropout               | 0.1   | 0.2 (spec override)                                               |
@@ -67,20 +68,6 @@ TEST_META = {"metrics": {"ndcg@10": 0.02}}
 QUANTIZER_META = {"model_path": "quantizer.pt", "wandb_run_id": None, "wandb_run_url": None}
 GENERATE_META = {"collision_rate": 0.01}
 
-# the real table, typed out by hand so a swapped pair shows up
-EXPECTED_BASE_CONFIGS = {
-    ("toys", "rqvae"): ("config/rq-vae/amazon_toy_tiger_gts.yaml", "config/recommender/amazon_toy_grid_gts.yaml"),
-    ("toys", "rqkmeans"): ("config/rq-kmeans/amazon_toy_rqkmeans_gts.yaml",
-                           "config/recommender/amazon_toy_grid_gts.yaml"),
-    ("toys", "fsq"): ("config/fsq/amazon_toy_gts.yaml", "config/recommender/amazon_toy_grid_fsq_gts.yaml"),
-    ("toys", "rfsq"): ("config/fsq/amazon_toy_rfsq_fixed_gts.yaml", "config/recommender/amazon_toy_grid_fsq_gts.yaml"),
-    ("music4all_onion", "rqvae"): ("config/rq-vae/onion_tiger_gts.yaml", "config/recommender/onion_grid_gts.yaml"),
-    ("music4all_onion", "rqkmeans"): ("config/rq-kmeans/onion_rqkmeans_gts.yaml",
-                                      "config/recommender/onion_grid_gts.yaml"),
-    ("music4all_onion", "fsq"): ("config/fsq/onion_gts.yaml", "config/recommender/onion_grid_fsq_gts.yaml"),
-}
-
-
 def _writes_meta(meta):
     """Side effect of a mocked stage function: write `meta` to the config's general.meta_json, as the real one does."""
     def side_effect(config_path, *args, **kwargs):
@@ -96,11 +83,10 @@ def _load(path):
 
 @pytest.fixture
 def quantizer_mocks(tmp_path, monkeypatch):
-    """Patches the base configs to a small YAML and mocks the three quantizer functions; returns (folder, mocks)."""
+    """Patches the config parts to one small YAML and mocks the three quantizer functions; returns (folder, mocks)."""
     base = tmp_path / "quantizer_base.yaml"
     base.write_text(QUANTIZER_BASE_YAML)
-    monkeypatch.setattr(stages, "BASE_CONFIGS", {("toys", "rqvae"): (str(base), "unused.yaml"),
-                                                 ("toys", "rqkmeans"): (str(base), "unused.yaml")})
+    monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([base], [Path("unused.yaml")]))
     with patch.object(stages.train_quantizer, "run_training", side_effect=_writes_meta(QUANTIZER_META)) as quantizer, \
             patch.object(stages.train_rqkmeans, "run_training", side_effect=_writes_meta(QUANTIZER_META)) as rqkmeans, \
             patch.object(stages.generate_semids, "run_generation", side_effect=_writes_meta(GENERATE_META)) as generate:
@@ -117,25 +103,121 @@ def _expected_quantizer_config(folder, meta_name):
     }
 
 
-# ---- base configs ---------------------------------------------------------------------------------------------
+# ---- config parts ---------------------------------------------------------------------------------------------
 
-def test_base_config_table_is_the_reference_pairing():
-    # FSQ and RFSQ need the recommender config with codebook_size 288; the others the one with 256
-    assert stages.BASE_CONFIGS == EXPECTED_BASE_CONFIGS
-
-
-@pytest.mark.parametrize("dataset, quantizer", list(EXPECTED_BASE_CONFIGS))
-def test_every_base_config_file_exists(dataset, quantizer):
-    quantizer_base, recommender_base = stages.base_configs(dataset, quantizer)
-    assert (quantizer_base.is_file(), recommender_base.is_file()) == (True, True)
+SEARCH = stages.SEARCH_CONFIGS
+PAIRS = [(dataset, quantizer) for dataset in ("toys", "music4all_onion")
+         for quantizer in ("rqvae", "rqkmeans", "fsq", "rfsq")]
 
 
-def test_pair_without_base_configs_is_rejected():
-    # there is no RFSQ config for Music4All-Onion yet
+def test_fsq_trial_gets_its_dataset_parts_and_the_288_code_vocabulary():
+    # FSQ codes need the 288-code vocabulary of the recommender
+    assert stages.config_parts("toys", "fsq") == (
+        [SEARCH / "general.yaml", SEARCH / "data/toys.yaml", SEARCH / "quantizer/fsq.yaml"],
+        [SEARCH / "general.yaml", SEARCH / "data/toys.yaml", SEARCH / "recommender/tiger.yaml",
+         SEARCH / "recommender/toys.yaml", SEARCH / "recommender/vocab_288.yaml"])
+
+
+def test_rqvae_trial_on_onion_gets_the_onion_parts_and_the_256_code_vocabulary():
+    # the Onion data and step budget, and the 256-code vocabulary of RQ-VAE
+    assert stages.config_parts("music4all_onion", "rqvae") == (
+        [SEARCH / "general.yaml", SEARCH / "data/music4all_onion.yaml", SEARCH / "quantizer/rqvae.yaml"],
+        [SEARCH / "general.yaml", SEARCH / "data/music4all_onion.yaml", SEARCH / "recommender/tiger.yaml",
+         SEARCH / "recommender/music4all_onion.yaml", SEARCH / "recommender/vocab_256.yaml"])
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS)
+def test_every_config_part_exists(dataset, quantizer):
+    quantizer_parts, recommender_parts = stages.config_parts(dataset, quantizer)
+    assert [part for part in quantizer_parts + recommender_parts if not part.is_file()] == []
+
+
+@pytest.mark.parametrize("dataset, quantizer", [("toys", "sasrec"), ("beauty", "rqvae")])
+def test_unknown_dataset_or_quantizer_is_rejected(dataset, quantizer):
     with pytest.raises(ValueError) as excinfo:
-        stages.base_configs("music4all_onion", "rfsq")
-    assert str(excinfo.value) == "no base configs for dataset 'music4all_onion' and quantizer 'rfsq'"
+        stages.config_parts(dataset, quantizer)
+    assert str(excinfo.value) == f"no search configs for dataset {dataset!r} and quantizer {quantizer!r}"
 
+
+def _merged(parts, tmp_path):
+    """The config a stage would get from `parts` without overrides, as a dict."""
+    return _load(write_resolved_config(parts, {}, tmp_path / "merged.yaml"))
+
+
+def _leaf_keys(node, prefix=""):
+    keys = []
+    for name, value in node.items():
+        keys += _leaf_keys(value, f"{prefix}{name}.") if isinstance(value, dict) else [f"{prefix}{name}"]
+    return keys
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS)
+def test_no_config_part_sets_a_driver_key(dataset, quantizer, tmp_path):
+    # the stages set these keys; a value in a part would be a second place that is never used
+    for parts in stages.config_parts(dataset, quantizer):
+        assert [key for key in _leaf_keys(_merged(parts, tmp_path)) if key in stages.DRIVER_KEYS] == []
+
+
+# The merged search configs are the configs the decided defaults were run with: the old base config of the pair plus
+# the overrides of its default entry in run_experiments.py (RQ_VAE_cal_b025_lr001_20k, FSQ_20k, RQ_KMeans,
+# RFSQ_Fixed_866_20k, whose overrides the Toys RFSQ default shares), driver keys left out. Named differences only:
+# | config             | key                             | old | search              | why                       |
+# |--------------------|---------------------------------|-----|---------------------|---------------------------|
+# | fsq                | model.latent_dimension          | 30  | 36                  | 2, 3 and 4 chunks fit     |
+# | rfsq               | model.quantizer_dropout         | 0.0 | 0.5                 | DAC's final choice        |
+# | rqkmeans           | general.use_wandb               | -   | True                | shared part; unread       |
+# | rqkmeans           | general.wandb_log_artifacts     | -   | False               | shared part; unread       |
+# | rqkmeans           | general.wandb_entity            | -   | the W&B entity      | shared part; unread       |
+# | rqkmeans           | general.wandb_project_quantizer | -   | mt-<data>-quantizer | shared part; unread       |
+# | recommender (Toys) | general.wandb_project_quantizer | -   | mt-amazon-quantizer | = train_seq2seq's default |
+RQVAE_DEFAULTS = {"model.commit_all_levels": True, "model.beta": 0.25, "train.num_epochs": 20000,
+                  "train.learning_rate": 0.01}
+OLD_CONFIGS = {
+    ("toys", "rqvae"): ("rq-vae/amazon_toy_tiger_gts.yaml", RQVAE_DEFAULTS, "recommender/amazon_toy_grid_gts.yaml"),
+    ("toys", "rqkmeans"): ("rq-kmeans/amazon_toy_rqkmeans_gts.yaml", {}, "recommender/amazon_toy_grid_gts.yaml"),
+    ("toys", "fsq"): ("fsq/amazon_toy_gts.yaml", {"train.num_epochs": 20000},
+                      "recommender/amazon_toy_grid_fsq_gts.yaml"),
+    ("toys", "rfsq"): ("fsq/amazon_toy_rfsq_fixed_gts.yaml", {"train.num_epochs": 20000},
+                       "recommender/amazon_toy_grid_fsq_gts.yaml"),
+    ("music4all_onion", "rqvae"): ("rq-vae/onion_tiger_gts.yaml", RQVAE_DEFAULTS, "recommender/onion_grid_gts.yaml"),
+    ("music4all_onion", "rqkmeans"): ("rq-kmeans/onion_rqkmeans_gts.yaml", {}, "recommender/onion_grid_gts.yaml"),
+    ("music4all_onion", "fsq"): ("fsq/onion_gts.yaml", {"train.num_epochs": 20000},
+                                 "recommender/onion_grid_fsq_gts.yaml"),
+    ("music4all_onion", "rfsq"): ("fsq/onion_rfsq_fixed_gts.yaml", {"train.num_epochs": 20000},
+                                  "recommender/onion_grid_fsq_gts.yaml"),
+}
+DECIDED = {"fsq": {"model.latent_dimension": 36}, "rfsq": {"model.quantizer_dropout": 0.5}}
+W_AND_B = {"general.use_wandb": True, "general.wandb_log_artifacts": False,
+           "general.wandb_entity": "tobias-mueller99-johannes-kepler-universit-t-linz"}
+QUANTIZER_PROJECT = {"toys": "mt-amazon-quantizer", "music4all_onion": "mt-onion-quantizer"}
+
+
+def _old_config(path, overrides):
+    """An old config with `overrides` set and the driver keys left out, as a dict."""
+    config = OmegaConf.load(stages.REPO_ROOT / "config" / path)
+    for key, value in overrides.items():
+        OmegaConf.update(config, key, value, force_add=True)
+    for key in stages.DRIVER_KEYS:
+        section, name = key.split(".")
+        config[section].pop(name, None)
+    return OmegaConf.to_container(config)
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS)
+def test_search_quantizer_config_is_the_old_default_run_up_to_the_named_differences(dataset, quantizer, tmp_path):
+    old_path, defaults, _ = OLD_CONFIGS[(dataset, quantizer)]
+    added = {}
+    if quantizer == "rqkmeans":
+        added = {**W_AND_B, "general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset]}
+    expected = _old_config(old_path, {**defaults, **DECIDED.get(quantizer, {}), **added})
+    assert _merged(stages.config_parts(dataset, quantizer)[0], tmp_path) == expected
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS)
+def test_search_recommender_config_is_the_old_reference_up_to_the_named_differences(dataset, quantizer, tmp_path):
+    _, _, old_path = OLD_CONFIGS[(dataset, quantizer)]
+    expected = _old_config(old_path, {"general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset]})
+    assert _merged(stages.config_parts(dataset, quantizer)[1], tmp_path) == expected
 
 # ---- quantizer stage ------------------------------------------------------------------------------------------
 
@@ -230,10 +312,10 @@ def _recommender(spec, folder):
 
 @pytest.fixture
 def recommender_mocks(tmp_path, monkeypatch):
-    """Patches the recommender base config to a small YAML and mocks training and testing; returns (folder, mocks)."""
+    """Patches the recommender config parts to one small YAML, mocks training and testing; returns (folder, mocks)."""
     base = tmp_path / "recommender_base.yaml"
     base.write_text(RECOMMENDER_BASE_YAML)
-    monkeypatch.setattr(stages, "BASE_CONFIGS", {("toys", "rqvae"): ("unused.yaml", str(base))})
+    monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([Path("unused.yaml")], [base]))
     with patch.object(stages.train_seq2seq, "run_training", side_effect=_writes_recommender_meta) as train, \
             patch.object(stages.test_seq2seq, "run_testing", side_effect=_writes_meta(TEST_META)) as test:
         yield tmp_path / "A-rqvae" / "trial_0007", {"train": train, "test": test}

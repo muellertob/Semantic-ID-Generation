@@ -24,19 +24,11 @@ from search.spec import TrialSpec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# (dataset, quantizer) -> (quantizer base config, recommender base config), relative to the repo root. The
-# recommender bases differ only in codebook_size: 288 for the FSQ-type quantizers, 256 for the others.
-BASE_CONFIGS = {
-    ("toys", "rqvae"): ("config/rq-vae/amazon_toy_tiger_gts.yaml", "config/recommender/amazon_toy_grid_gts.yaml"),
-    ("toys", "rqkmeans"): ("config/rq-kmeans/amazon_toy_rqkmeans_gts.yaml",
-                           "config/recommender/amazon_toy_grid_gts.yaml"),
-    ("toys", "fsq"): ("config/fsq/amazon_toy_gts.yaml", "config/recommender/amazon_toy_grid_fsq_gts.yaml"),
-    ("toys", "rfsq"): ("config/fsq/amazon_toy_rfsq_fixed_gts.yaml", "config/recommender/amazon_toy_grid_fsq_gts.yaml"),
-    ("music4all_onion", "rqvae"): ("config/rq-vae/onion_tiger_gts.yaml", "config/recommender/onion_grid_gts.yaml"),
-    ("music4all_onion", "rqkmeans"): ("config/rq-kmeans/onion_rqkmeans_gts.yaml",
-                                      "config/recommender/onion_grid_gts.yaml"),
-    ("music4all_onion", "fsq"): ("config/fsq/onion_gts.yaml", "config/recommender/onion_grid_fsq_gts.yaml"),
-}
+# The search configs: each stage config is merged from parts of this folder (no key is set by two parts); a dataset
+# has search configs when it has a data part.
+SEARCH_CONFIGS = REPO_ROOT / "config" / "search"
+# codes per level the recommender embeds: 288 = 8*6*6 for the FSQ-type quantizers, for every grid
+VOCABULARY = {"rqvae": 256, "rqkmeans": 256, "fsq": 288, "rfsq": 288}
 
 DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "general.meta_json",
                "general.run_name", "general.recommender_model_dir", "general.wandb_dir", "general.compile",
@@ -56,13 +48,15 @@ class RecommenderResult:
     recommender_meta: dict
 
 
-def base_configs(dataset: str, quantizer: str) -> tuple[Path, Path]:
-    """The (quantizer, recommender) base config paths of a dataset and quantizer."""
-    try:
-        quantizer_base, recommender_base = BASE_CONFIGS[(dataset, quantizer)]
-    except KeyError:
-        raise ValueError(f"no base configs for dataset {dataset!r} and quantizer {quantizer!r}") from None
-    return REPO_ROOT / quantizer_base, REPO_ROOT / recommender_base
+def config_parts(dataset: str, quantizer: str) -> tuple[list[Path], list[Path]]:
+    """The config parts of the (quantizer, recommender) stage of a dataset and quantizer."""
+    if not (SEARCH_CONFIGS / "data" / f"{dataset}.yaml").is_file() or quantizer not in VOCABULARY:
+        raise ValueError(f"no search configs for dataset {dataset!r} and quantizer {quantizer!r}")
+    shared = [SEARCH_CONFIGS / "general.yaml", SEARCH_CONFIGS / "data" / f"{dataset}.yaml"]
+    recommender = SEARCH_CONFIGS / "recommender"
+    return ([*shared, SEARCH_CONFIGS / "quantizer" / f"{quantizer}.yaml"],
+            [*shared, recommender / "tiger.yaml", recommender / f"{dataset}.yaml",
+             recommender / f"vocab_{VOCABULARY[quantizer]}.yaml"])
 
 
 def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerResult:
@@ -75,7 +69,7 @@ def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerRe
         raise ValueError(f"the quantizer stage does not run when semids_from is set ({spec.semids_from})")
     _reject_driver_keys("quantizer_overrides", spec.quantizer_overrides)
     folder = Path(folder)
-    base, _ = base_configs(spec.dataset, spec.quantizer)
+    parts, _ = config_parts(spec.dataset, spec.quantizer)
     semids = folder / "semids.pt"
     quantizer_meta = folder / "meta" / "quantizer.json"
     driver = {
@@ -89,17 +83,17 @@ def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerRe
 
     if spec.quantizer == "rqkmeans":
         driver["general.output_path"] = str(semids)
-        config = _write(base, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
+        config = _write(parts, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
         train_rqkmeans.run_training(str(config))
         return QuantizerResult(semids, _read_meta(quantizer_meta), None)
 
-    config = _write(base, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
+    config = _write(parts, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
     train_quantizer.run_training(str(config))
     quantizer_meta_data = _read_meta(quantizer_meta)
 
     # the SIDs come from the config the quantizer was trained with; only the meta file differs
     generate_meta = folder / "meta" / "generate.json"
-    generate_config = _write(base, spec.quantizer_overrides, {**driver, "general.meta_json": str(generate_meta)},
+    generate_config = _write(parts, spec.quantizer_overrides, {**driver, "general.meta_json": str(generate_meta)},
                              folder / "configs" / "generate.yaml")
     generate_semids.run_generation(str(generate_config), model_path=driver["general.model_path"],
                                    output_path=str(semids))
@@ -117,7 +111,7 @@ def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Pa
     """Write the resolved recommender config of `spec` to <folder>/configs/recommender.yaml and return its path."""
     _reject_driver_keys("recommender_overrides", spec.recommender_overrides)
     folder = Path(folder)
-    _, base = base_configs(spec.dataset, spec.quantizer)
+    _, parts = config_parts(spec.dataset, spec.quantizer)
     driver = {
         "general.seed": spec.recommender_seed,
         "general.meta_json": str(_recommender_meta(folder)),
@@ -127,7 +121,7 @@ def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Pa
         "general.compile": compile,
         **_wandb_keys(spec, folder, compile, "recommender"),
     }
-    return _write(base, spec.recommender_overrides, driver, folder / "configs" / "recommender.yaml")
+    return _write(parts, spec.recommender_overrides, driver, folder / "configs" / "recommender.yaml")
 
 
 def recommender(spec: TrialSpec, folder: str | Path, config: str | Path, on_validation) -> RecommenderResult:
@@ -146,14 +140,14 @@ def test(spec: TrialSpec, folder: str | Path, best_checkpoint: str | Path) -> di
     folder = Path(folder)
     test_meta = folder / "meta" / "test.json"
     # the trained config itself, so the model is tested exactly as it was trained; only the meta file differs
-    config = write_resolved_config(folder / "configs" / "recommender.yaml", {"general.meta_json": str(test_meta)},
+    config = write_resolved_config([folder / "configs" / "recommender.yaml"], {"general.meta_json": str(test_meta)},
                                    folder / "configs" / "test.yaml")
     test_seq2seq.run_testing(str(config), str(semids_path(spec, folder)), model_path=str(best_checkpoint))
     return _read_meta(test_meta)
 
 
-def _write(base: Path, overrides: dict, driver: dict, dest: Path) -> Path:
-    return write_resolved_config(base, {**overrides, **driver}, dest, allow_new=DRIVER_KEYS)
+def _write(parts: list[Path], overrides: dict, driver: dict, dest: Path) -> Path:
+    return write_resolved_config(parts, {**overrides, **driver}, dest, allow_new=DRIVER_KEYS)
 
 
 def _wandb_keys(spec: TrialSpec, folder: Path, compile: bool, stage: str) -> dict:

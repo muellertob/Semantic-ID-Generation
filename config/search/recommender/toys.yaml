@@ -1,0 +1,7 @@
+# The Toys step budget: 100k steps, TIGER's Toys budget.
+seq2seq:
+  num_epochs: 1471                # x 68 steps (gts) = 100k steps
+  eval_delay_epochs: 150
+
+general:
+  wandb_project_recommender: "mt-amazon-recommender" # read by train_seq2seq; the driver's wandb_project wins

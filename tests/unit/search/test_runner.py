@@ -75,7 +75,7 @@ def mocks(tmp_path, monkeypatch):
     """Mocks the stages (except recommender_config), the clock and the clean-up; the recommender sends CURVE."""
     base = tmp_path / "recommender_base.yaml"
     base.write_text(RECOMMENDER_BASE_YAML)
-    monkeypatch.setattr(stages, "BASE_CONFIGS", {("toys", "rqvae"): ("unused.yaml", str(base))})
+    monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([Path("unused.yaml")], [base]))
     found = {"quantizer": Mock(), "recommender": Mock(side_effect=_recommender_sending(CURVE)), "test": Mock(),
              "wandb": Mock(run=None), "gc": Mock(), "torch": Mock()}
     for name in ("quantizer", "recommender", "test"):

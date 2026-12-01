@@ -1,0 +1,10 @@
+# Amazon Toys under the global temporal split; the quantizer fits on the stage-1 items only.
+data:
+  dataset: "amazon"
+  category: "toys"
+  split_protocol: "gts"           # global temporal split
+  gts_q_test: 0.9
+  gts_q_val: 0.9
+
+general:
+  wandb_project_quantizer: "mt-amazon-quantizer" # read by the trainers; the driver's wandb_project wins

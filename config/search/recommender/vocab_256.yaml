@@ -1,0 +1,3 @@
+# Codes per level the recommender embeds: 256 for RQ-VAE and RQ-KMeans.
+seq2seq:
+  codebook_size: 256

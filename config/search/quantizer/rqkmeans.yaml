@@ -1,0 +1,10 @@
+# RQ-KMeans with the decided defaults (centered, L2-normalized input; residuals L2-normalized before every level);
+# fits without W&B.
+data:
+  input_normalization: "center_l2" # none | center | center_l2 | std_l2
+
+model:
+  codebook_layers: 3
+  codebook_size: 256
+  n_iters: 100
+  normalize_residuals: True

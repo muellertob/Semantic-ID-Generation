@@ -1,0 +1,7 @@
+# The Onion step budget: the same 100k steps as on Toys.
+seq2seq:
+  num_epochs: 1961                # x 51 steps (12,930 train rows / batch 256) = 100k steps
+  eval_delay_epochs: 200          # x 51 steps = 10,200 steps, as 150 x 68 on Toys
+
+general:
+  wandb_project_recommender: "mt-onion-recommender" # read by train_seq2seq; the driver's wandb_project wins

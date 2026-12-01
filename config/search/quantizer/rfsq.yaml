@@ -1,0 +1,27 @@
+# Residual FSQ with fixed per-level scales and the decided Stage-1 defaults (20k epochs, quantizer dropout 0.5 as
+# DAC's final model); the reference trial of the RFSQ search.
+data:
+  batch_size: 1024                # as for RQ-VAE
+  input_normalization: "none"     # none | center | center_l2 | std_l2
+  split: "train"
+
+model:
+  quantizer_type: "rfsq_fixed"
+  input_dimension: 768
+  hidden_dimensions: [512, 256, 128]
+  latent_dimension: 3             # must equal the number of entries in level_list (no projections)
+  codebook_layers: 3              # residual quantizer stages
+  level_list: [8, 6, 6]           # possible values per channel at every stage
+  loss_type: l1
+  quantizer_dropout: 0.5          # probability that an item is trained with only its first n levels (n uniform)
+  normalize_inputs: True          # model-internal input normalization (BatchNorm + L2 norm)
+
+train:
+  optimizer: "adam"
+  learning_rate: 1e-3
+  weight_decay: 0
+  num_epochs: 20000               # TIGER's Stage-1 length, as for RQ-VAE
+  use_lr_scheduler: False
+
+general:
+  sid_type: "R-FSQ_Fixed"
