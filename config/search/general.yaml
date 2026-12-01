@@ -1,8 +1,7 @@
 # Search configs: every stage config of the Optuna driver is merged from these parts (search/stages.py,
-# config_parts); no key is set by two parts. The driver keys (seed, paths, compile, W&B names) are set by the
-# driver and appear in no part.
+# config_parts); no key is set by two parts. The driver keys (seed, paths, compile, W&B names, saving, and the
+# recommender's vocabulary and levels) are set by the driver and appear in no part.
 general:
   use_wandb: True
   wandb_log_artifacts: False
   wandb_entity: "tobias-mueller99-johannes-kepler-universit-t-linz"
-  save_model: True

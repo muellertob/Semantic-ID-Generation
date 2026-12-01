@@ -2,8 +2,9 @@
 The stage calls of one search trial.
 
 Each stage first writes its resolved config to <trial>/configs/ (so the trial folder records what ran) and is
-then called as a function in the worker process. The driver keys (seed, paths, compile, W&B names) are set here
-and only here; a spec override may not set them, so trial.json cannot state another seed or path than the one used.
+then called as a function in the worker process. The driver keys (seed, paths, compile, W&B names, saving, and the
+vocabulary and levels of the SID source) are set here and only here; a spec override may not set them, so trial.json
+cannot state another seed, path or SID shape than the one used.
 
 W&B: one project per dataset and stage, sid-search-<dataset>-quantizer and -recommender (each with its own
 metrics). The group is the folder's parent (the study of a search trial, the source trial of a rerun) and the run name
@@ -12,7 +13,10 @@ without W&B, so the W&B keys of its quantizer stage stay unused.
 """
 import dataclasses
 import json
+import math
 from pathlib import Path
+
+from omegaconf import OmegaConf
 
 import generate_semids
 import test_seq2seq
@@ -27,12 +31,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # The search configs: each stage config is merged from parts of this folder (no key is set by two parts); a dataset
 # has search configs when it has a data part.
 SEARCH_CONFIGS = REPO_ROOT / "config" / "search"
-# codes per level the recommender embeds: 288 = 8*6*6 for the FSQ-type quantizers, for every grid
-VOCABULARY = {"rqvae": 256, "rqkmeans": 256, "fsq": 288, "rfsq": 288}
 
 DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "general.meta_json",
                "general.run_name", "general.recommender_model_dir", "general.wandb_dir", "general.compile",
-               "general.wandb_project", "general.wandb_group", "general.wandb_run_name", "general.wandb_tags")
+               "general.wandb_project", "general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
+               "general.save_model", "seq2seq.codebook_size", "seq2seq.codebook_layers")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -44,19 +47,19 @@ class QuantizerResult:
 
 @dataclasses.dataclass(frozen=True)
 class RecommenderResult:
-    best_checkpoint: Path
+    best_checkpoint: Path | None  # None when the run was not tested: no checkpoint is saved
     recommender_meta: dict
 
 
 def config_parts(dataset: str, quantizer: str) -> tuple[list[Path], list[Path]]:
     """The config parts of the (quantizer, recommender) stage of a dataset and quantizer."""
-    if not (SEARCH_CONFIGS / "data" / f"{dataset}.yaml").is_file() or quantizer not in VOCABULARY:
+    if not (SEARCH_CONFIGS / "data" / f"{dataset}.yaml").is_file() \
+            or not (SEARCH_CONFIGS / "quantizer" / f"{quantizer}.yaml").is_file():
         raise ValueError(f"no search configs for dataset {dataset!r} and quantizer {quantizer!r}")
     shared = [SEARCH_CONFIGS / "general.yaml", SEARCH_CONFIGS / "data" / f"{dataset}.yaml"]
     recommender = SEARCH_CONFIGS / "recommender"
     return ([*shared, SEARCH_CONFIGS / "quantizer" / f"{quantizer}.yaml"],
-            [*shared, recommender / "tiger.yaml", recommender / f"{dataset}.yaml",
-             recommender / f"vocab_{VOCABULARY[quantizer]}.yaml"])
+            [*shared, recommender / "tiger.yaml", recommender / f"{dataset}.yaml"])
 
 
 def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerResult:
@@ -83,6 +86,7 @@ def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerRe
 
     if spec.quantizer == "rqkmeans":
         driver["general.output_path"] = str(semids)
+        driver["general.save_model"] = True  # train_rqkmeans requires the key; neural quantizers always save
         config = _write(parts, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
         train_rqkmeans.run_training(str(config))
         return QuantizerResult(semids, _read_meta(quantizer_meta), None)
@@ -100,11 +104,32 @@ def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerRe
     return QuantizerResult(semids, quantizer_meta_data, _read_meta(generate_meta))
 
 
+def _sid_source(spec: TrialSpec, folder: str | Path) -> Path:
+    """The folder whose quantizer made the SIDs: the source trial's when semids_from is set, else this trial's own."""
+    return Path(spec.semids_from) if spec.semids_from is not None else Path(folder)
+
+
 def semids_path(spec: TrialSpec, folder: str | Path) -> Path:
-    """The SIDs the recommender trains on: the source trial's when semids_from is set, else this trial's own."""
-    if spec.semids_from is not None:
-        return Path(spec.semids_from) / "semids.pt"
-    return Path(folder) / "semids.pt"
+    """The SIDs the recommender trains on."""
+    return _sid_source(spec, folder) / "semids.pt"
+
+
+def _sid_shape(spec: TrialSpec, folder: str | Path) -> dict:
+    """
+    The vocabulary and levels the recommender must embed: codes per level and levels of the SID source's quantizer.
+
+    Codes per level are the product of model.level_list for FSQ-type quantizers, else model.codebook_size (as
+    generate-ids sets its collision limit). train_seq2seq would default both silently, so a missing config is an error.
+    """
+    path = _sid_source(spec, folder) / "configs" / "quantizer.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(f"the SID source has no quantizer config: {path}")
+    model = OmegaConf.load(path).model
+    if "level_list" in model:
+        codes = math.prod(model.level_list)
+    else:
+        codes = model.codebook_size
+    return {"seq2seq.codebook_size": codes, "seq2seq.codebook_layers": model.codebook_layers}
 
 
 def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Path:
@@ -113,6 +138,8 @@ def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Pa
     folder = Path(folder)
     _, parts = config_parts(spec.dataset, spec.quantizer)
     driver = {
+        **_sid_shape(spec, folder),
+        "general.save_model": spec.run_test,  # the search selects on validation; only tested runs need the checkpoint
         "general.seed": spec.recommender_seed,
         "general.meta_json": str(_recommender_meta(folder)),
         "general.run_name": "recommender",
@@ -128,11 +155,11 @@ def recommender(spec: TrialSpec, folder: str | Path, config: str | Path, on_vali
     """
     Train the recommender with `config` (from recommender_config) on the SIDs of `spec`; `on_validation` is passed
     through to train_seq2seq.run_training. The best checkpoint is <folder>/checkpoints/recommender_best.pt, as named in
-    the recommender meta.
+    the recommender meta; it is None when the run is not tested (spec.run_test False), since nothing was saved.
     """
     train_seq2seq.run_training(str(config), str(semids_path(spec, folder)), on_validation=on_validation)
     meta = _read_meta(_recommender_meta(Path(folder)))
-    return RecommenderResult(Path(meta["best_model_path"]), meta)
+    return RecommenderResult(Path(meta["best_model_path"]) if spec.run_test else None, meta)
 
 
 def test(spec: TrialSpec, folder: str | Path, best_checkpoint: str | Path) -> dict:

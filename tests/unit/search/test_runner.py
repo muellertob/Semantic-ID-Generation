@@ -76,6 +76,9 @@ def mocks(tmp_path, monkeypatch):
     base = tmp_path / "recommender_base.yaml"
     base.write_text(RECOMMENDER_BASE_YAML)
     monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([Path("unused.yaml")], [base]))
+    # the quantizer stage is mocked, so no quantizer config exists to read the SID shape from
+    monkeypatch.setattr(stages, "_sid_shape", lambda spec, folder: {"seq2seq.codebook_size": 256,
+                                                                     "seq2seq.codebook_layers": 3})
     found = {"quantizer": Mock(), "recommender": Mock(side_effect=_recommender_sending(CURVE)), "test": Mock(),
              "wandb": Mock(run=None), "gc": Mock(), "torch": Mock()}
     for name in ("quantizer", "recommender", "test"):

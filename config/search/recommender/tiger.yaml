@@ -1,5 +1,6 @@
 # The Stage-2 reference configuration (TIGER's model with GRID's optimizer values, no LR schedule, no early
-# stopping, best validation NDCG@10 checkpoint); the vocabulary and the step budget come from their own parts.
+# stopping, best validation NDCG@10 checkpoint); the step budget comes from the dataset part (vocabulary, levels
+# and saving are set by the driver).
 seq2seq:
   d_model: 128
   d_kv: 64
@@ -18,7 +19,6 @@ seq2seq:
   # data
   max_history_len: 20
   user_tokens: 0
-  codebook_layers: 3
   data_augmentation: True
 
   # training loop
