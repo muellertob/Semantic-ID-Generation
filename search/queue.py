@@ -16,7 +16,7 @@ import socket
 from datetime import datetime
 from pathlib import Path
 
-from search.json_files import create_json
+from search.json_files import create_json, read_json
 from search.layout import job_path, queue_dir, rerun_folder, trial_number
 from search.reaper import GRACE, MAX_RETRIES
 from search.spec import TrialSpec
@@ -89,29 +89,30 @@ def claim_next(dataset_dir: str | Path, gpu_name: str | None, now: datetime) -> 
     """Take the next job this worker may run: final before confirm, oldest first; None if there is none."""
     _check_aware(now)
     for kind in KINDS:  # final before confirm
-        for job in _jobs(dataset_dir, kind):
+        for job in list_jobs(dataset_dir, kind):
             attempt = _open_attempt(job)
             if attempt is None:
                 continue
-            data = json.loads(job.read_text())
-            if data["require_gpu"] not in (None, gpu_name):
+            spec, require_gpu = read_job(job)
+            if require_gpu not in (None, gpu_name):
                 continue
             try:
                 create_json(_claim(job, attempt), _stamp(now))
             except FileExistsError:
                 continue  # another worker was faster
-            return Claimed(job, attempt, TrialSpec.from_json(data["spec"]), rerun_folder(job, attempt))
+            return Claimed(job, attempt, spec, rerun_folder(job, attempt))
     return None
 
 
 def release(dataset_dir: str | Path, now: datetime) -> list[Path]:
-    """Release every stale attempt (see job_state); returns the release files this call created."""
+    """Release every stale attempt (see job_status); returns the release files this call created."""
     _check_aware(now)
     released = []
-    for job in [job for kind in KINDS for job in _jobs(dataset_dir, kind)]:
-        state, attempt = _state(job, now)
-        if state != "stale":
+    for job in [job for kind in KINDS for job in list_jobs(dataset_dir, kind)]:
+        status = job_status(job, now)
+        if status.state != "stale":
             continue
+        attempt = status.attempts - 1
         try:
             create_json(_release(job, attempt), _stamp(now))
         except FileExistsError:
@@ -120,29 +121,41 @@ def release(dataset_dir: str | Path, now: datetime) -> list[Path]:
     return released
 
 
-def job_state(job: str | Path, now: datetime) -> str:
+@dataclasses.dataclass(frozen=True)
+class JobStatus:
+    state: str
+    attempts: int  # taken so far, released or not
+    trial: dict | None  # the last attempt's trial.json, also after its release; None while not written
+
+
+def job_status(job: str | Path, now: datetime) -> JobStatus:
     """
-    "queued": an attempt can be taken; "running": taken, and its worker shows life; "stale": taken, but crashed or
-    its worker died, with a retry left (release() frees it); "done": complete; "failed": infeasible, or no retry left.
+    A job's state, by its last attempt: "queued": an attempt can be taken; "running": taken, and its worker shows life;
+    "stale": taken, but crashed or its worker died, with a retry left (release() frees it); "done": complete;
+    "failed": infeasible, or no retry left. Every file is read once, so state and trial describe the same attempt.
     """
     _check_aware(now)
-    return _state(Path(job), now)[0]
-
-
-def _state(job: Path, now: datetime) -> tuple[str, int | None]:
-    """The state and the attempt it refers to (the last one taken)."""
-    if _open_attempt(job) is not None:
-        return "queued", None
-    attempt = _last_claim(job)
+    job = Path(job)
+    attempts = 0
+    while _claim(job, attempts).exists():
+        attempts += 1
+    if attempts == 0:
+        return JobStatus("queued", 0, None)
+    attempt = attempts - 1
     folder = rerun_folder(job, attempt)
-    outcome = _outcome(folder)
+    trial = read_json(folder / "trial.json")
+    if _release(job, attempt).exists():
+        return JobStatus("queued", attempts, trial)
+    outcome = trial.get("outcome") if trial else None
     if outcome is not None and outcome["status"] == "complete":
-        return "done", attempt
-    if outcome is not None and outcome["failure_class"] == "infeasible":
-        return "failed", attempt
-    if outcome is None and _alive(folder, _claim(job, attempt), now):
-        return "running", attempt
-    return ("stale" if attempt < MAX_RETRIES else "failed"), attempt
+        state = "done"
+    elif outcome is not None and outcome["failure_class"] == "infeasible":
+        state = "failed"
+    elif outcome is None and _alive(folder, _claim(job, attempt), now):
+        state = "running"
+    else:
+        state = "stale" if attempt < MAX_RETRIES else "failed"
+    return JobStatus(state, attempts, trial)
 
 
 def _open_attempt(job: Path) -> int | None:
@@ -155,13 +168,6 @@ def _open_attempt(job: Path) -> int | None:
     return attempt
 
 
-def _last_claim(job: Path) -> int:
-    attempt = 0
-    while _claim(job, attempt + 1).exists():
-        attempt += 1
-    return attempt
-
-
 def _alive(folder: Path, claim: Path, now: datetime) -> bool:
     """The heartbeat is younger than GRACE; before the first beat, the claim is."""
     heartbeat = folder / "heartbeat"
@@ -169,20 +175,21 @@ def _alive(folder: Path, claim: Path, now: datetime) -> bool:
     return now - last_sign <= GRACE
 
 
-def _outcome(folder: Path) -> dict | None:
-    trial_json = folder / "trial.json"
-    return json.loads(trial_json.read_text()).get("outcome") if trial_json.exists() else None
-
-
-def _jobs(dataset_dir: str | Path, kind: str) -> list[Path]:
-    """Oldest first; the name breaks ties, so every worker sees the same order."""
-    jobs = []
+def list_jobs(dataset_dir: str | Path, kind: str) -> list[Path]:
+    """The jobs of `kind`, oldest first; the name breaks ties, so every worker sees the same order."""
+    found = []
     for job in queue_dir(dataset_dir, kind).glob("*.json"):
         try:
-            jobs.append((job.stat().st_mtime, job.name, job))
+            found.append((job.stat().st_mtime, job.name, job))
         except FileNotFoundError:
             continue  # removed by hand since the listing
-    return [job for _, _, job in sorted(jobs)]
+    return [job for _, _, job in sorted(found)]
+
+
+def read_job(job: str | Path) -> tuple[TrialSpec, str | None]:
+    """The spec of a job and the card it requires (None: any card)."""
+    data = json.loads(Path(job).read_text())
+    return TrialSpec.from_json(data["spec"]), data["require_gpu"]
 
 
 def _claim(job: Path, attempt: int) -> Path:

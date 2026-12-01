@@ -11,7 +11,8 @@ import pytest
 from search import queue
 from search.json_files import create_json
 from search.layout import rerun_folder
-from search.queue import Claimed, claim_next, confirm_spec, final_spec, job_state, queue_reruns, release
+from search.queue import (Claimed, JobStatus, claim_next, confirm_spec, final_spec, job_status, queue_reruns,
+                          read_job, release)
 from search.spec import TrialSpec
 
 # Two search trials of one cell (Toys, RQ-VAE):
@@ -206,6 +207,12 @@ def test_a_final_job_records_the_required_gpu(tmp_path, a_trial, b_trial):
                                                   {"spec": final.to_json(), "require_gpu": GPU})
 
 
+def test_a_job_is_read_back_as_the_spec_and_card_it_was_queued_with(a_trial):
+    [job] = queue_reruns(a_trial, "confirm", [7], require_gpu=GPU)
+
+    assert read_job(job) == (_confirm_a(a_trial, 7), GPU)
+
+
 def test_an_unknown_kind_is_refused(tmp_path, a_trial):
     # a typo would otherwise create a queue folder no worker reads
     with pytest.raises(ValueError, match="kind must be one of"):
@@ -275,11 +282,15 @@ def _taken(job, attempt=0, minutes_ago=60, released=False):
         _stamp(job.with_suffix(f".release-{attempt}"), minutes_ago)
 
 
+def _rerun_trial(outcome):
+    return {"spec": RERUN.to_json(), "context": {}, "outcome": outcome}
+
+
 def _ended(job, attempt, outcome, beat_minutes_ago=600):
     """The run folder as the runner leaves it: trial.json with the outcome, a heartbeat that stopped at the end."""
     folder = rerun_folder(job, attempt)
     folder.mkdir(parents=True)
-    create_json(folder / "trial.json", {"spec": RERUN.to_json(), "context": {}, "outcome": outcome})
+    create_json(folder / "trial.json", _rerun_trial(outcome))
     _stamp(folder / "heartbeat", beat_minutes_ago)
 
 
@@ -392,7 +403,7 @@ def test_after_two_retries_a_crashed_job_is_failed_for_good(dataset, x):
     _taken(x, 2)
     _ended(x, 2, CRASH)
 
-    assert (release(dataset, NOW), job_state(x, NOW)) == ([], "failed")
+    assert (release(dataset, NOW), job_status(x, NOW)) == ([], JobStatus("failed", 3, _rerun_trial(CRASH)))
 
 
 def test_releasing_again_adds_nothing(dataset, x):
@@ -429,33 +440,38 @@ def test_a_released_attempt_leaves_the_next_attempt_alone(dataset, x):
         [], ["A-rqvae-t0007-s99.claim-0", "A-rqvae-t0007-s99.claim-1", "A-rqvae-t0007-s99.release-0"], claim_1)
 
 
-# | case        | files of X                                    | state    | why                                       |
-# |-------------|-----------------------------------------------|----------|-------------------------------------------|
-# | new         | job only                                      | queued   | nothing taken yet                         |
-# | live        | claim-0, heartbeat 1 min                      | running  | its worker shows life                     |
-# | dead-worker | claim-0, heartbeat 16 min                     | stale    | older than the grace, retries left        |
-# | crashed     | claim-0, outcome crash                        | stale    | a crash is retried like a dead worker     |
-# | complete    | claim-0, outcome complete                     | done     |                                           |
-# | infeasible  | claim-0, outcome infeasible                   | failed   | never retried                             |
-# | released    | claim-0, release-0, outcome crash             | queued   | attempt 1 can be taken                    |
+# trial: the last attempt's trial.json, named by its outcome; None while that attempt has written none
+# | case        | files of X                         | state, attempts, trial | why                                   |
+# |-------------|------------------------------------|------------------------|---------------------------------------|
+# | new         | job only                           | queued, 0, None        | nothing taken yet                     |
+# | live        | claim-0, heartbeat 1 min           | running, 1, None       | its worker shows life                 |
+# | dead-worker | claim-0, heartbeat 16 min          | stale, 1, None         | older than the grace, retries left    |
+# | crashed     | claim-0, outcome crash             | stale, 1, crash        | a crash is retried like a dead worker |
+# | complete    | claim-0, outcome complete          | done, 1, complete      | a complete outcome ends the job       |
+# | infeasible  | claim-0, outcome infeasible        | failed, 1, infeasible  | never retried                         |
+# | released    | claim-0, release-0, outcome crash  | queued, 1, crash       | attempt 1 can be taken                |
+# | retried     | claim 0-2, release 0-1, beat 1 min | running, 3, None       | released attempts count too           |
 @pytest.mark.parametrize("prepare, expected", [
-    (lambda x: None, "queued"),
-    (lambda x: (_taken(x), _beat(x, 0, 1)), "running"),
-    (lambda x: (_taken(x), _beat(x, 0, 16)), "stale"),
-    (lambda x: (_taken(x), _ended(x, 0, CRASH)), "stale"),
-    (lambda x: (_taken(x), _ended(x, 0, COMPLETE)), "done"),
-    (lambda x: (_taken(x), _ended(x, 0, INFEASIBLE)), "failed"),
-    (lambda x: (_taken(x, 0, released=True), _ended(x, 0, CRASH)), "queued"),
-], ids=["new", "live", "dead-worker", "crashed", "complete", "infeasible", "released"])
-def test_a_job_is_queued_running_stale_done_or_failed_by_its_last_attempt(x, prepare, expected):
+    (lambda x: None, JobStatus("queued", 0, None)),
+    (lambda x: (_taken(x), _beat(x, 0, 1)), JobStatus("running", 1, None)),
+    (lambda x: (_taken(x), _beat(x, 0, 16)), JobStatus("stale", 1, None)),
+    (lambda x: (_taken(x), _ended(x, 0, CRASH)), JobStatus("stale", 1, _rerun_trial(CRASH))),
+    (lambda x: (_taken(x), _ended(x, 0, COMPLETE)), JobStatus("done", 1, _rerun_trial(COMPLETE))),
+    (lambda x: (_taken(x), _ended(x, 0, INFEASIBLE)), JobStatus("failed", 1, _rerun_trial(INFEASIBLE))),
+    (lambda x: (_taken(x, 0, released=True), _ended(x, 0, CRASH)), JobStatus("queued", 1, _rerun_trial(CRASH))),
+    (lambda x: (_taken(x, 0, released=True), _taken(x, 1, released=True), _taken(x, 2), _beat(x, 2, 1)),
+     JobStatus("running", 3, None)),
+], ids=["new", "live", "dead-worker", "crashed", "complete", "infeasible", "released", "retried"])
+def test_a_job_counts_every_attempt_and_has_the_state_and_trial_of_its_last_one(x, prepare, expected):
     prepare(x)
 
-    assert job_state(x, NOW) == expected
+    assert job_status(x, NOW) == expected
 
 
 @pytest.mark.parametrize("call", [lambda dataset, now: claim_next(dataset, GPU, now), release,
-                                  lambda dataset, now: job_state(dataset / "queue/confirm/A-rqvae-t0007-s99.json", now)],
-                         ids=["claim_next", "release", "job_state"])
+                                  lambda dataset, now: job_status(dataset / "queue/confirm/A-rqvae-t0007-s99.json",
+                                                                  now)],
+                         ids=["claim_next", "release", "job_status"])
 def test_a_naive_time_is_refused(dataset, x, call):
     # a naive time stamped into a claim would make every later comparison with UTC times fail
     with pytest.raises(ValueError, match="now must be timezone-aware"):

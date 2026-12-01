@@ -3,7 +3,18 @@ from pathlib import Path
 
 import pytest
 
-from search.layout import job_path, rerun_folder, trial_folder, trial_number
+from search.layout import job_path, rerun_folder, study_parts, trial_folder, trial_number
+
+
+def test_a_study_folder_is_read_as_dataset_phase_and_quantizer():
+    assert study_parts("/search/toys/B-rqkmeans") == ("toys", "B", "rqkmeans")
+
+
+# a study folder is <phase>-<quantizer>, each part without "-"
+@pytest.mark.parametrize("name", ["queue", "A-rq-vae", "-rqvae"])
+def test_a_folder_that_is_no_study_folder_is_refused(name):
+    with pytest.raises(ValueError, match="is no study folder"):
+        study_parts(Path("/search/toys") / name)
 
 
 def test_a_trial_folder_is_named_after_the_four_digit_trial_number():

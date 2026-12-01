@@ -40,5 +40,11 @@ def replace_json(path: str | Path, data: dict) -> None:
         tmp.unlink(missing_ok=True)  # gone after a successful replace; left only by a failed write
 
 
+def read_json(path: str | Path) -> dict | None:
+    """The data in `path`, or None if it does not exist."""
+    path = Path(path)
+    return json.loads(path.read_text()) if path.exists() else None
+
+
 def _tmp_path(path: Path) -> Path:
     return path.with_name(f"{path.name}.{socket.gethostname()}.{os.getpid()}.tmp")

@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from search import json_files
-from search.json_files import create_json, replace_json
+from search.json_files import create_json, read_json, replace_json
 
 DATA = {"spec": {"dataset": "toys"}, "context": {"host": "gpu1"}}
 
@@ -97,3 +97,14 @@ def test_replace_json_overwrites_an_existing_file(tmp_path):
     replace_json(tmp_path / "trial.json", DATA)
 
     assert (_files(tmp_path), json.loads((tmp_path / "trial.json").read_text())) == (["trial.json"], DATA)
+
+
+def test_read_json_returns_what_was_written(tmp_path):
+    create_json(tmp_path / "trial.json", DATA)
+
+    assert read_json(tmp_path / "trial.json") == DATA
+
+
+def test_read_json_of_a_missing_file_is_none(tmp_path):
+    # a run folder before its runner wrote trial.json
+    assert read_json(tmp_path / "trial.json") is None

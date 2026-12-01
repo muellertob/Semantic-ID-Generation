@@ -9,6 +9,18 @@ import re
 from pathlib import Path
 
 
+JOURNAL = "journal.log"  # the Optuna journal of a study, in its study folder
+
+
+def study_parts(study_dir: str | Path) -> tuple[str, str, str]:
+    """(dataset, phase, quantizer) of a study folder <dataset>/<phase>-<quantizer>; ValueError for any other folder."""
+    study_dir = Path(study_dir)
+    match = re.fullmatch(r"([^-]+)-([^-]+)", study_dir.name)
+    if match is None:
+        raise ValueError(f"{study_dir} is no study folder (<phase>-<quantizer>)")
+    return study_dir.parent.name, match.group(1), match.group(2)
+
+
 def trial_folder(study_dir: str | Path, number: int) -> Path:
     return Path(study_dir) / f"trial_{number:04d}"
 
