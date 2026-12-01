@@ -3,7 +3,16 @@ from pathlib import Path
 
 import pytest
 
-from search.layout import job_path, rerun_folder, study_parts, trial_folder, trial_number
+from search.layout import job_path, rerun_folder, study_dir, study_name, study_parts, trial_folder, trial_number
+
+
+def test_a_study_is_named_after_its_folder_relative_to_the_search_root():
+    # one name for Optuna, the folder and the export
+    assert study_name("toys", "A", "rqvae") == "toys/A-rqvae"
+
+
+def test_a_study_folder_is_named_phase_dash_quantizer_inside_its_dataset():
+    assert study_dir("/search", "toys", "A", "rqvae") == Path("/search/toys/A-rqvae")
 
 
 def test_a_study_folder_is_read_as_dataset_phase_and_quantizer():

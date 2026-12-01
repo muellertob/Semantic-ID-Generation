@@ -1,5 +1,5 @@
 """
-Names inside a dataset folder, in one place, so the worker, the reaper and the rerun queue agree on them.
+Names inside the search root, in one place, so the worker, the reaper and the rerun queue agree on them.
 
 Every run writes into a folder of its own: a trial folder is named after the Optuna trial number, a rerun folder
 after kind, source trial, seed and, from the first retry on, the attempt.
@@ -10,6 +10,15 @@ from pathlib import Path
 
 
 JOURNAL = "journal.log"  # the Optuna journal of a study, in its study folder
+
+
+def study_name(dataset: str, phase: str, quantizer: str) -> str:
+    """The Optuna study name: the study folder relative to the search root, e.g. toys/A-rqvae."""
+    return f"{dataset}/{phase}-{quantizer}"
+
+
+def study_dir(root: str | Path, dataset: str, phase: str, quantizer: str) -> Path:
+    return Path(root) / study_name(dataset, phase, quantizer)
 
 
 def study_parts(study_dir: str | Path) -> tuple[str, str, str]:
