@@ -1,7 +1,7 @@
 """
 Run files for the search tests, built as the code writes them: a trial spec, an outcome, trial.json and a heartbeat.
 
-Tests of the modules that read these files (study, reaper, queue, export) cannot run a real trial, so they write the
+Tests of the modules that read these files (reaper, queue) cannot run a real trial, so they write the
 files themselves. Building them here, from the writers' own functions, keeps every test on the real format;
 test_builders.py checks the builders against the runner and the heartbeat.
 """
