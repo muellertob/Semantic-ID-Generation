@@ -40,7 +40,7 @@ general:
 SPEC = TrialSpec(
     dataset="toys", quantizer="rqvae", phase="A",
     quantizer_overrides={"model.beta": 0.25}, recommender_overrides={"seq2seq.dropout": 0.2},
-    quantizer_seed=42, recommender_seed=7, semids_from=None, max_steps=100_000, run_test=False,
+    quantizer_seed=42, recommender_seed=7, semids_from=None, run_test=False,
     source={"study": "toys.A.rqvae", "trial_number": 7, "retry_of": None},
 )
 # Recommender base (patched in as its only config part):
@@ -497,6 +497,22 @@ def test_recommender_override_of_a_derived_key_is_rejected(recommender_mocks, ke
     with pytest.raises(ValueError) as excinfo:
         stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides={key: "x"}), folder, compile=False)
     assert str(excinfo.value) == f"recommender_overrides must not set driver keys: ['{key}']"
+
+
+@pytest.mark.parametrize("overrides, named", [
+    ({"seq2seq.checkpoint_metric.k": 5}, "['seq2seq.checkpoint_metric.k']"),
+    ({"seq2seq.checkpoint_metric": {"metric": "recall", "k": 10}}, "['seq2seq.checkpoint_metric']"),
+    # a section above the metric would be merged into the config and change it as well
+    ({"seq2seq": {"checkpoint_metric": {"metric": "recall", "k": 5}}}, "['seq2seq']"),
+])
+def test_recommender_override_of_the_checkpoint_metric_is_rejected(recommender_mocks, overrides, named):
+    # the objective is validation NDCG@10 from the search config; another metric would select checkpoints and
+    # report values on another scale than the study's other trials
+    folder, _ = recommender_mocks
+    with pytest.raises(ValueError) as excinfo:
+        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides=overrides), folder, compile=False)
+    assert str(excinfo.value) == f"recommender_overrides must not set the checkpoint metric: {named}"
+    assert not (folder / "configs" / "recommender.yaml").exists()
 
 
 def test_test_evaluates_the_best_checkpoint_with_the_trained_config(recommender_mocks):

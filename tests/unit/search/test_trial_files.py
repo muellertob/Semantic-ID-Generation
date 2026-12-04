@@ -10,7 +10,7 @@ from search.trial_files import sid_source
 # the Phase A trial whose SIDs a toys / rqvae Phase B run trains on
 SOURCE = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 3e-4},
                    recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                   max_steps=200_000, run_test=False,
+                   run_test=False,
                    source={"study": "toys/A-rqvae", "trial_number": 3, "retry_of": None})
 COMPLETE = {"status": "complete", "value": 0.05, "failure_class": None, "error": None,
             "timings": {"quantizer_seconds": 10, "recommender_seconds": 20, "test_seconds": None}}

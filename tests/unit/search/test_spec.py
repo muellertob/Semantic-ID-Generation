@@ -26,7 +26,6 @@ REF = TrialSpec(
     quantizer_seed=42,
     recommender_seed=42,
     semids_from=None,
-    max_steps=100_000,
     run_test=False,
     source={"study": "toys.A.rqvae", "trial_number": 7, "retry_of": None},
 )
@@ -49,7 +48,6 @@ REF_JSON = {
     "quantizer_seed": 42,
     "recommender_seed": 42,
     "semids_from": None,
-    "max_steps": 100000,
     "run_test": False,
     "source": {"study": "toys.A.rqvae", "trial_number": 7, "retry_of": None},
 }
@@ -61,7 +59,7 @@ def test_round_trip_through_a_json_file_is_exact(spec):
     assert TrialSpec.from_json(json.loads(text)) == spec
 
 
-def test_to_json_writes_exactly_the_eleven_fields():
+def test_to_json_writes_exactly_the_ten_fields():
     assert REF.to_json() == REF_JSON
 
 
@@ -74,11 +72,19 @@ def test_from_json_rejects_an_unknown_key():
 
 
 def test_from_json_rejects_a_missing_key():
-    # no defaults: an old or truncated file fails instead of running with a guessed budget
-    data = {k: v for k, v in REF_JSON.items() if k != "max_steps"}
+    # no defaults: an old or truncated file fails instead of running with a guessed seed
+    data = {k: v for k, v in REF_JSON.items() if k != "recommender_seed"}
     with pytest.raises(ValueError) as excinfo:
         TrialSpec.from_json(data)
-    assert str(excinfo.value) == "TrialSpec JSON is missing keys: ['max_steps']"
+    assert str(excinfo.value) == "TrialSpec JSON is missing keys: ['recommender_seed']"
+
+
+def test_from_json_rejects_a_step_budget():
+    # the recommender's budget is the epoch count of the search config; a step budget in a job file would be
+    # read by nothing, so the job would claim a budget it never had
+    with pytest.raises(ValueError) as excinfo:
+        TrialSpec.from_json({**REF_JSON, "max_steps": 200000})
+    assert str(excinfo.value) == "TrialSpec JSON has unknown keys: ['max_steps']"
 
 
 def test_phase_outside_the_four_phases_is_rejected():
@@ -92,8 +98,8 @@ def test_phase_outside_the_four_phases_is_rejected():
     [
         # a string seed would land unchecked in the stage config
         ("quantizer_seed", "42", "quantizer_seed must be int, got str"),
-        # bool is an int subclass in Python, but True is not a step budget
-        ("max_steps", True, "max_steps must be int, got bool"),
+        # bool is an int subclass in Python, but True is not a seed
+        ("recommender_seed", True, "recommender_seed must be int, got bool"),
         # the string "false" is truthy and would run the test set
         ("run_test", "false", "run_test must be bool, got str"),
     ],

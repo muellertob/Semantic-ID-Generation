@@ -24,7 +24,7 @@ HOST = CONTEXT["host"]  # this machine's name
 CARD = {"host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}
 SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 0.01},
                    recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                   max_steps=100_000, run_test=False, source={})
+                   run_test=False, source={})
 
 
 def _outcome(status, value=None, failure_class=None, error=None, test_seconds=None):

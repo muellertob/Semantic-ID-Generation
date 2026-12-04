@@ -32,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # has search configs when it has a data part.
 SEARCH_CONFIGS = REPO_ROOT / "config" / "search"
 
+CHECKPOINT_METRIC = "seq2seq.checkpoint_metric"  # the objective; set by the search config only
 DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "general.meta_json",
                "general.run_name", "general.recommender_model_dir", "general.wandb_dir", "general.compile",
                "general.wandb_project", "general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
@@ -135,6 +136,7 @@ def _sid_shape(spec: TrialSpec, folder: str | Path) -> dict:
 def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Path:
     """Write the resolved recommender config of `spec` to <folder>/configs/recommender.yaml and return its path."""
     _reject_driver_keys("recommender_overrides", spec.recommender_overrides)
+    _reject_checkpoint_metric(spec.recommender_overrides)
     folder = Path(folder)
     _, parts = config_parts(spec.dataset, spec.quantizer)
     driver = {
@@ -194,6 +196,16 @@ def _reject_driver_keys(name: str, overrides: dict) -> None:
     driver_keys = sorted(key for key in overrides if key in DRIVER_KEYS)
     if driver_keys:
         raise ValueError(f"{name} must not set driver keys: {driver_keys}")
+
+
+def _reject_checkpoint_metric(overrides: dict) -> None:
+    # the objective is validation NDCG@10 as the search config sets it; another metric would select checkpoints
+    # and report values on another scale than every other trial of the study
+    # the key itself, a key below it, or a section above it that holds it
+    keys = sorted(key for key in overrides if key == CHECKPOINT_METRIC or key.startswith(f"{CHECKPOINT_METRIC}.")
+                  or CHECKPOINT_METRIC.startswith(f"{key}."))
+    if keys:
+        raise ValueError(f"recommender_overrides must not set the checkpoint metric: {keys}")
 
 
 def _read_meta(path: Path) -> dict:

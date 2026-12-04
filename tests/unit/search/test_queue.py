@@ -23,7 +23,7 @@ from search.spec import TrialSpec
 Q = {"train.lr": 3e-4, "train.beta": 0.25}
 R = {"training.learning_rate": 1e-3, "training.weight_decay": 1e-4}
 SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides=Q, recommender_overrides={},
-                   quantizer_seed=42, recommender_seed=42, semids_from=None, max_steps=200_000, run_test=False,
+                   quantizer_seed=42, recommender_seed=42, semids_from=None, run_test=False,
                    source={"study": "A-rqvae", "trial_number": 7, "retry_of": None})
 COMPLETE = {"status": "complete", "value": 0.05, "failure_class": None, "error": None,
             "timings": {"quantizer_seconds": 10, "recommender_seconds": 20, "test_seconds": None}}
@@ -73,7 +73,7 @@ def test_a_confirm_of_a_phase_b_trial_reruns_only_the_recommender_on_the_same_si
     # the quantizer seed stays 42: the SIDs at semids_from came from that seed
     assert confirm_spec(b_trial, 7, False) == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="confirm", quantizer_overrides={}, recommender_overrides=R,
-        quantizer_seed=42, recommender_seed=7, semids_from=str(a_trial), max_steps=200_000, run_test=False,
+        quantizer_seed=42, recommender_seed=7, semids_from=str(a_trial), run_test=False,
         source={"from": str(b_trial)})
 
 
@@ -91,7 +91,7 @@ def test_a_final_of_a_phase_b_trial_fits_the_quantizer_config_of_its_phase_a_tri
     # the candidate is A's quantizer with B's recommender; each final seed fits its own SIDs
     assert final_spec(b_trial, 1) == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="final", quantizer_overrides=Q, recommender_overrides=R,
-        quantizer_seed=1, recommender_seed=1, semids_from=None, max_steps=200_000, run_test=True,
+        quantizer_seed=1, recommender_seed=1, semids_from=None, run_test=True,
         source={"from": str(b_trial), "quantizer_from": str(a_trial)})
 
 
@@ -221,7 +221,7 @@ def test_a_final_job_records_the_required_gpu(tmp_path, a_trial, b_trial):
 
     # the spec is row "final of a Phase B trial"; the job adds only where it may run
     final = TrialSpec(dataset="toys", quantizer="rqvae", phase="final", quantizer_overrides=Q, recommender_overrides=R,
-                      quantizer_seed=1, recommender_seed=1, semids_from=None, max_steps=200_000, run_test=True,
+                      quantizer_seed=1, recommender_seed=1, semids_from=None, run_test=True,
                       source={"from": str(b_trial), "quantizer_from": str(a_trial)})
 
     assert (job, json.loads(job.read_text())) == (tmp_path / "toys/queue/final/B-rqvae-t0012-s1.json",

@@ -24,10 +24,10 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 SPEC = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"model.beta": 0.25},
                  recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                 max_steps=100_000, run_test=False, source={"study": "toys.A.rqvae", "trial_number": 7})
+                 run_test=False, source={"study": "toys.A.rqvae", "trial_number": 7})
 SPEC_B = TrialSpec(dataset="toys", quantizer="rqvae", phase="B", quantizer_overrides={}, recommender_overrides={},
                    quantizer_seed=42, recommender_seed=42, semids_from="/search/toys/A-rqvae/trial_0003",
-                   max_steps=100_000, run_test=False, source={})
+                   run_test=False, source={})
 CONTEXT = {"host": "gpu1", "compile": False}
 
 RECOMMENDER_BASE_YAML = """\
@@ -201,18 +201,18 @@ def test_the_value_stays_the_validation_maximum_when_the_test_runs(mocks, folder
 
 
 def test_the_metric_comes_from_the_resolved_recommender_config(mocks, folder):
-    # selected on recall@10 by the spec; ndcg@10 peaks elsewhere, so reading it would give 0.35:
+    # selected on recall@10 by the config part; ndcg@10 peaks elsewhere, so reading it would give 0.35:
     # | step | recall@10 | ndcg@10 | best_recall@10 |
     # |------|-----------|---------|----------------|
     # | 68   | 0.6       | 0.30    | 0.6            |
     # | 136  | 0.5       | 0.35    | 0.6            |
     mocks["recommender"].side_effect = _recommender_sending([_record(68, 0.30, 0.30, recall=0.6, best_recall=0.6),
                                                    _record(136, 0.35, 0.35, recall=0.5, best_recall=0.6)])
-    overrides = {"seq2seq.checkpoint_metric.metric": "recall"}
-    spec = TrialSpec.from_json({**SPEC.to_json(), "recommender_overrides": overrides})
+    base = folder.parent / "recommender_base.yaml"  # the part the mocks fixture hands to the recommender stage
+    base.write_text(RECOMMENDER_BASE_YAML.replace("metric: ndcg", "metric: recall"))
     study = optuna.create_study(direction="maximize")
 
-    outcome = _run(spec, folder, study.ask())
+    outcome = _run(SPEC, folder, study.ask())
 
     assert (outcome.value, study.trials[0].intermediate_values) == (0.6, {68: 0.6, 136: 0.6})
 

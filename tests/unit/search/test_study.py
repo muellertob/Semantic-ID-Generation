@@ -23,7 +23,7 @@ GRID_POINTS = [{"input": "l2", "L": 2}, {"input": "l2", "L": 3},
 # the Phase A trial whose SIDs a toys / rqvae Phase B study trains on
 SOURCE = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 3e-4},
                    recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                   max_steps=200_000, run_test=False,
+                   run_test=False,
                    source={"study": "toys/A-rqvae", "trial_number": 3, "retry_of": None})
 
 

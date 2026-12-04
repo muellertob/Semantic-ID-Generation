@@ -25,7 +25,6 @@ class TrialSpec:
         semids_from is set, because the quantizer stage does not run then.
     quantizer_seed, recommender_seed: seeds of the two stages.
     semids_from: trial folder whose semids.pt the recommender uses, or None to fit the quantizer.
-    max_steps: recommender step budget.
     run_test: run the test set after training (reruns only).
     source: provenance, keys are free; the rerun queue writes {"from": <trial folder>} and, for the final run of a
         Phase B trial, "quantizer_from": <its Phase A trial folder>.
@@ -38,7 +37,6 @@ class TrialSpec:
     quantizer_seed: int
     recommender_seed: int
     semids_from: str | None
-    max_steps: int
     run_test: bool
     source: dict[str, Any]
 
@@ -78,7 +76,7 @@ def _accepted_types(hint) -> tuple[type, ...]:
 
 
 def _check_type(name: str, value, accepted: tuple[type, ...]) -> None:
-    # bool is a subclass of int, but True as a step budget or seed is a mistake, not a number
+    # bool is a subclass of int, but True as a seed is a mistake, not a number
     is_bool_for_int = isinstance(value, bool) and bool not in accepted
     if not isinstance(value, accepted) or is_bool_for_int:
         names = " or ".join(t.__name__ for t in accepted)
