@@ -2,7 +2,7 @@
 # Adagrad lr 1e-2, 20k epochs); the reference trial of the RQ-VAE search.
 data:
   batch_size: 1024
-  input_normalization: "none"     # none | center | center_l2 | std_l2
+  input_normalization: "none"     # none | center | center_l2 | std_l2 | l2
   split: "train"
 
 model:

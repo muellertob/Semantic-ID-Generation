@@ -55,7 +55,7 @@ def load_amazon_split(category, split_config):
     )
 
 
-INPUT_NORMALIZATIONS = ("none", "center", "center_l2", "std_l2")
+INPUT_NORMALIZATIONS = ("none", "center", "center_l2", "std_l2", "l2")
 
 
 def normalize_items(x, train_mask, mode):
@@ -65,12 +65,15 @@ def normalize_items(x, train_mask, mode):
 
     mode: 'none' (unchanged), 'center' (subtract the training mean), 'center_l2' (center, then
     L2-normalize rows), 'std_l2' (center, divide each dimension by sqrt(var + 1e-5) of the
-    training items as BatchNorm does, then L2-normalize rows).
+    training items as BatchNorm does, then L2-normalize rows), 'l2' (L2-normalize rows without centering,
+    as GRID's RK-Means and SID-Repro do; no training statistics are used).
     """
     if mode not in INPUT_NORMALIZATIONS:
         raise ValueError(f"input_normalization must be one of {INPUT_NORMALIZATIONS}, got {mode!r}")
     if mode == "none":
         return x
+    if mode == "l2":
+        return F.normalize(x, p=2, dim=1)
     train = x[train_mask]
     x = x - train.mean(dim=0)
     if mode == "std_l2":

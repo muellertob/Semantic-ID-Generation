@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from data.loader import normalize_items
+from data.loader import INPUT_NORMALIZATIONS, normalize_items
 
 X = torch.tensor([[1., 0.], [3., 4.], [2., 2.]])
 TRAIN_MASK = torch.tensor([True, True, False])
@@ -53,3 +53,14 @@ def test_statistics_come_from_training_items_only(mode):
 def test_unknown_mode_raises():
     with pytest.raises(ValueError, match="input_normalization must be one of"):
         normalize_items(X, TRAIN_MASK, "foo")
+
+
+def test_l2_scales_rows_to_unit_length_without_centering():
+    # Centering on the one training row [3, 4] would turn row 0 into zero; without it rows are [3,4]/5, [0,2]/2.
+    x = torch.tensor([[3., 4.], [0., 2.]])
+    expected = torch.tensor([[0.6, 0.8], [0.0, 1.0]])
+    torch.testing.assert_close(normalize_items(x, torch.tensor([True, False]), "l2"), expected)
+
+
+def test_l2_is_an_accepted_input_normalization():
+    assert INPUT_NORMALIZATIONS == ("none", "center", "center_l2", "std_l2", "l2")

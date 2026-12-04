@@ -1,0 +1,245 @@
+"""
+Tests for search/spaces.py: each space maps a trial's parameters to the config overrides of its stage, the
+distributions are the protocol's, the references are the search-config defaults and lie in their spaces, the
+RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key, and the
+fingerprint changes with exactly the values a space reads.
+"""
+import warnings
+
+import optuna
+import pytest
+from omegaconf import OmegaConf
+from optuna.distributions import CategoricalDistribution, FloatDistribution
+from optuna.trial import FixedTrial
+
+from data.loader import INPUT_NORMALIZATIONS
+from search import spaces
+from search.config_io import write_resolved_config
+from search.spaces import Overrides, fingerprint, grid, reference, space
+from search.stages import DRIVER_KEYS, config_parts
+
+DATASETS = ("toys", "music4all_onion")
+QUANTIZERS = ("rqvae", "rqkmeans", "fsq", "rfsq")
+# the five spaces as (phase, quantizer); Phase B is the same for every quantizer
+STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("A", "rqkmeans"), ("B", "rqvae")]
+TPE_STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("B", "rqvae")]
+INVALID_STUDIES = [("confirm", "rqvae"), ("final", "fsq"), ("A", "sasrec")]
+
+RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
+FSQ_REFERENCE = {"levels": "8-6-6", "lr": 1e-3, "loss": "l1"}
+RFSQ_REFERENCE = {"levels": "8-6-6", "dropout": 0.5, "lr": 1e-3, "loss": "l1"}
+RECOMMENDER_REFERENCE = {"lr": 5e-4, "dropout": 0.1, "weight_decay": 1e-6, "size": "S"}
+GRID_POINTS = [{"input": "l2", "normalize_residuals": True}, {"input": "l2", "normalize_residuals": False},
+               {"input": "center_l2", "normalize_residuals": True},
+               {"input": "center_l2", "normalize_residuals": False}]
+# one point per space besides the reference and the grid, at the other ends of the ranges
+OTHER_POINTS = [(("A", "rqvae"), {"lr": 3e-3, "beta": 2.0, "latent": 64}),
+                (("A", "fsq"), {"levels": "2x8", "lr": 1e-4, "loss": "mse"}),
+                (("A", "rfsq"), {"levels": "2x8", "dropout": 0.0, "lr": 1e-2, "loss": "mse"}),
+                (("B", "rqvae"), {"lr": 3e-3, "dropout": 0.3, "weight_decay": 1e-1, "size": "M"})]
+REFERENCES = {("A", "rqvae"): RQVAE_REFERENCE, ("A", "fsq"): FSQ_REFERENCE, ("A", "rfsq"): RFSQ_REFERENCE,
+              ("B", "rqvae"): RECOMMENDER_REFERENCE}
+# every point of every study: the references, the grid points and the other points
+ALL_POINTS = [(study, params) for study, params in REFERENCES.items()] \
+    + [(("A", "rqkmeans"), point) for point in GRID_POINTS] + OTHER_POINTS
+
+
+@pytest.fixture(autouse=True)
+def quiet_optuna():
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+
+def overrides_of(study, params):
+    return space(*study)(FixedTrial(params))
+
+
+def test_rqvae_space_sets_learning_rate_beta_and_latent_dimension():
+    assert overrides_of(("A", "rqvae"), {"lr": 0.005, "beta": 0.5, "latent": 64}) == Overrides(
+        quantizer={"train.learning_rate": 0.005, "model.beta": 0.5, "model.latent_dimension": 64}, recommender={})
+
+
+def test_fsq_space_maps_the_levels_name_to_the_level_list():
+    assert overrides_of(("A", "fsq"), {"levels": "4-4-4-4", "lr": 0.002, "loss": "mse"}) == Overrides(
+        quantizer={"model.level_list": [4, 4, 4, 4], "train.learning_rate": 0.002, "model.loss_type": "mse"},
+        recommender={})
+
+
+def test_rfsq_latent_dimension_is_the_number_of_channels_of_the_levels():
+    assert overrides_of(("A", "rfsq"), {"levels": "2x8", "dropout": 1.0, "lr": 0.002, "loss": "l1"}) == Overrides(
+        quantizer={"model.level_list": [2] * 8, "model.latent_dimension": 8, "model.quantizer_dropout": 1.0,
+                   "train.learning_rate": 0.002, "model.loss_type": "l1"}, recommender={})
+
+
+def test_rqkmeans_space_sets_input_normalization_and_residual_normalization():
+    assert overrides_of(("A", "rqkmeans"), {"input": "l2", "normalize_residuals": False}) == Overrides(
+        quantizer={"data.input_normalization": "l2", "model.normalize_residuals": False}, recommender={})
+
+
+# M doubles every width of S (TIGER's model): d_model, d_ff and the attention's heads at d_kv 64
+@pytest.mark.parametrize("size, d_model, d_ff, num_heads", [("M", 256, 2048, 12), ("S", 128, 1024, 6)])
+def test_recommender_space_maps_the_size_to_model_feed_forward_and_attention_width(size, d_model, d_ff, num_heads):
+    params = {"lr": 1e-3, "dropout": 0.2, "weight_decay": 1e-4, "size": size}
+    assert overrides_of(("B", "rqvae"), params) == Overrides(
+        quantizer={}, recommender={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2,
+                                   "seq2seq.weight_decay": 1e-4, "seq2seq.d_model": d_model, "seq2seq.d_ff": d_ff,
+                                   "seq2seq.num_heads": num_heads})
+
+
+def test_overrides_hold_fresh_lists_so_a_caller_cannot_change_the_levels():
+    overrides_of(("A", "fsq"), {"levels": "8-6-6", "lr": 1e-3, "loss": "l1"}).quantizer["model.level_list"].append(1)
+    assert spaces.LEVELS["8-6-6"] == [8, 6, 6]
+
+
+EXPECTED_DISTRIBUTIONS = [
+    (("A", "rqvae"), {"lr": FloatDistribution(3e-3, 1e-2, log=True), "beta": FloatDistribution(0.1, 2.0, log=True),
+                      "latent": CategoricalDistribution([32, 64])}),
+    (("A", "fsq"), {"levels": CategoricalDistribution(["8-6-6", "4-4-4-4", "2x8"]),
+                    "lr": FloatDistribution(1e-4, 1e-2, log=True),
+                    "loss": CategoricalDistribution(["l1", "mse"])}),
+    (("A", "rfsq"), {"levels": CategoricalDistribution(["8-6-6", "4-4-4-4", "2x8"]),
+                     "dropout": CategoricalDistribution([0.0, 0.5, 1.0]),
+                     "lr": FloatDistribution(1e-4, 1e-2, log=True),
+                     "loss": CategoricalDistribution(["l1", "mse"])}),
+    (("A", "rqkmeans"), {"input": CategoricalDistribution(["l2", "center_l2"]),
+                         "normalize_residuals": CategoricalDistribution([True, False])}),
+    (("B", "rqvae"), {"lr": FloatDistribution(1e-4, 3e-3, log=True),
+                      "dropout": CategoricalDistribution([0.1, 0.2, 0.3]),
+                      "weight_decay": FloatDistribution(1e-6, 1e-1, log=True),
+                      "size": CategoricalDistribution(["S", "M"])}),
+]
+
+
+@pytest.mark.parametrize("study, expected", EXPECTED_DISTRIBUTIONS)
+def test_space_suggests_exactly_the_protocols_distributions(study, expected):
+    trial = optuna.create_study().ask()
+    space(*study)(trial)
+    assert trial.distributions == expected
+
+
+@pytest.mark.parametrize("quantizer", QUANTIZERS)
+def test_phase_a_uses_the_quantizers_space(quantizer):
+    assert space("A", quantizer) is {"rqvae": spaces._rqvae, "rqkmeans": spaces._rqkmeans, "fsq": spaces._fsq,
+                                     "rfsq": spaces._rfsq}[quantizer]
+
+
+@pytest.mark.parametrize("quantizer", QUANTIZERS)
+def test_phase_b_uses_the_recommender_space_for_every_quantizer(quantizer):
+    assert space("B", quantizer) is spaces._recommender
+
+
+@pytest.mark.parametrize("function", [space, reference, grid, fingerprint])
+@pytest.mark.parametrize("phase, quantizer", INVALID_STUDIES)
+def test_a_study_other_than_phase_a_or_b_of_a_known_quantizer_is_rejected(function, phase, quantizer):
+    with pytest.raises(ValueError):
+        function(phase, quantizer)
+
+
+@pytest.mark.parametrize("study", TPE_STUDIES)
+def test_the_reference_is_enqueued_and_suggested_unchanged_in_its_space(study):
+    study_ = optuna.create_study()
+    study_.enqueue_trial(reference(*study))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        trial = study_.ask()
+        space(*study)(trial)
+    assert trial.params == REFERENCES[study]
+
+
+@pytest.mark.parametrize("study", TPE_STUDIES)
+def test_the_reference_is_a_fresh_copy(study):
+    reference(*study).clear()
+    assert reference(*study) == REFERENCES[study]
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+@pytest.mark.parametrize("study", TPE_STUDIES)
+def test_the_reference_overrides_equal_the_search_config_defaults(dataset, study, tmp_path):
+    overrides = overrides_of(study, reference(*study))
+    stage = 1 if study[0] == "B" else 0
+    values = overrides.recommender if stage else overrides.quantizer
+    merged = OmegaConf.load(write_resolved_config(config_parts(dataset, study[1])[stage], {}, tmp_path / "c.yaml"))
+    config = OmegaConf.to_container(merged)
+    assert {key: config[key.split(".")[0]][key.split(".")[1]] for key in values} == values
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_the_rqkmeans_default_is_one_point_of_its_grid(dataset, tmp_path):
+    merged = OmegaConf.load(write_resolved_config(config_parts(dataset, "rqkmeans")[0], {}, tmp_path / "c.yaml"))
+    default = {"input": merged.data.input_normalization, "normalize_residuals": merged.model.normalize_residuals}
+    # (center_l2, True) is one of the grid points, so the default runs without a separate enqueue
+    assert default == {"input": "center_l2", "normalize_residuals": True}
+
+
+def test_the_rqkmeans_grid_lists_the_choices_of_its_space():
+    assert grid("A", "rqkmeans") == {"input": ["l2", "center_l2"], "normalize_residuals": [True, False]}
+
+
+def test_the_four_grid_points_give_four_distinct_overrides():
+    overrides = [overrides_of(("A", "rqkmeans"), point).quantizer for point in GRID_POINTS]
+    assert overrides == [{"data.input_normalization": "l2", "model.normalize_residuals": True},
+                         {"data.input_normalization": "l2", "model.normalize_residuals": False},
+                         {"data.input_normalization": "center_l2", "model.normalize_residuals": True},
+                         {"data.input_normalization": "center_l2", "model.normalize_residuals": False}]
+
+
+def test_rqkmeans_has_no_reference():
+    assert reference("A", "rqkmeans") is None
+
+
+@pytest.mark.parametrize("study", TPE_STUDIES)
+def test_a_tpe_study_has_no_grid(study):
+    assert grid(*study) is None
+
+
+@pytest.mark.parametrize("quantizer", ["rqkmeans", "fsq", "rfsq"])
+def test_phase_b_has_no_grid_for_any_quantizer(quantizer):
+    assert grid("B", quantizer) is None
+
+
+def test_the_grid_equals_the_choices_of_the_rqkmeans_space():
+    trial = optuna.create_study().ask()
+    space("A", "rqkmeans")(trial)
+    assert grid("A", "rqkmeans") == {name: list(d.choices) for name, d in trial.distributions.items()}
+
+
+def test_the_same_values_give_the_same_fingerprint():
+    assert fingerprint("A", "fsq") == fingerprint("A", "fsq")
+
+
+# value changed -> the studies whose fingerprint changes
+@pytest.mark.parametrize("target, key, value, changed", [
+    (spaces.RQVAE, "lr", (1e-3, 1e-2), {("A", "rqvae")}),
+    (spaces.LEVELS, "2x8", [2] * 6, {("A", "fsq"), ("A", "rfsq")}),
+    (spaces.SIZES, "M", {"d_model": 256, "d_ff": 4096, "num_heads": 12}, {("B", "rqvae")}),
+])
+def test_the_fingerprint_changes_with_exactly_the_values_a_space_reads(monkeypatch, target, key, value, changed):
+    before = {study: fingerprint(*study) for study in STUDIES}
+    monkeypatch.setitem(target, key, value)
+    assert {study for study in STUDIES if fingerprint(*study) != before[study]} == changed
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+@pytest.mark.parametrize("study, params", ALL_POINTS)
+def test_every_override_key_exists_in_the_search_configs(dataset, study, params, tmp_path):
+    overrides = overrides_of(study, params)
+    quantizer_parts, recommender_parts = config_parts(dataset, study[1])
+    for parts, values in ((quantizer_parts, overrides.quantizer), (recommender_parts, overrides.recommender)):
+        if values:
+            write_resolved_config(parts, values, tmp_path / "c.yaml")
+
+
+@pytest.mark.parametrize("study, params", ALL_POINTS)
+def test_spaces_never_set_what_the_driver_sets(study, params):
+    overrides = overrides_of(study, params)
+    keys = [*overrides.quantizer, *overrides.recommender]
+    assert [k for k in keys if k in DRIVER_KEYS or k.startswith("seq2seq.checkpoint_metric")] == []
+
+
+def test_every_rqkmeans_input_choice_is_an_input_normalization_the_loader_accepts():
+    assert set(spaces.RQKMEANS["input"]) <= set(INPUT_NORMALIZATIONS)
+
+
+@pytest.mark.parametrize("choices", [spaces.FSQ["loss"], spaces.RFSQ["loss"]])
+def test_every_loss_choice_is_l1_or_mse(choices):
+    # modules/vae/model.py treats every value other than "l1" as MSE without an error, so a typo would go unnoticed
+    assert set(choices) <= {"l1", "mse"}
