@@ -6,8 +6,6 @@ import pytest
 
 from search.reporter import ValidationReporter, objective_value, read_records
 
-optuna.logging.set_verbosity(optuna.logging.WARNING)
-
 
 def _record(epoch, step, ndcg, best):
     return {"epoch": epoch, "global_step": step, "ndcg@10": ndcg, "best_ndcg@10": best}

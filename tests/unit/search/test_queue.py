@@ -14,6 +14,7 @@ from search.layout import rerun_folder
 from search.queue import (Claimed, JobStatus, claim_next, confirm_spec, final_spec, job_status, queue_reruns,
                           read_job, release)
 from search.spec import TrialSpec
+from tests.unit.search.builders import CONTEXT, GPU, make_outcome, make_spec, write_beat, write_trial
 
 # Two search trials of one cell (Toys, RQ-VAE):
 # | trial                 | phase | quantizer overrides Q | recommender overrides | seeds | semids_from    |
@@ -22,35 +23,21 @@ from search.spec import TrialSpec
 # | B-rqvae/trial_0012    | B     | {}                    | R {lr: 1e-3, wd: 1e-4}| 42/42 | the A trial    |
 Q = {"train.lr": 3e-4, "train.beta": 0.25}
 R = {"training.learning_rate": 1e-3, "training.weight_decay": 1e-4}
-SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides=Q, recommender_overrides={},
-                   quantizer_seed=42, recommender_seed=42, semids_from=None, run_test=False,
-                   source={"study": "A-rqvae", "trial_number": 7, "retry_of": None})
-COMPLETE = {"status": "complete", "value": 0.05, "failure_class": None, "error": None,
-            "timings": {"quantizer_seconds": 10, "recommender_seconds": 20, "test_seconds": None}}
-GPU = "NVIDIA GeForce RTX 3090"
-
-
-def _trial(folder, spec, outcome=COMPLETE):
-    folder.mkdir(parents=True)
-    data = {"spec": spec.to_json(), "context": {"host": "gpu1"}}
-    if outcome is not None:
-        data["outcome"] = outcome
-    create_json(folder / "trial.json", data)
-    return folder
+SPEC_A = make_spec(quantizer_overrides=Q, source={"study": "toys/A-rqvae", "trial_number": 7, "retry_of": None})
+COMPLETE = make_outcome()
 
 
 @pytest.fixture
 def a_trial(tmp_path):
-    folder = _trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A)
-    (folder / "semids.pt").touch()  # the SIDs it fitted, which the B trial trains on
-    return folder
+    # with the SIDs it fitted, which the B trial trains on
+    return write_trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A, COMPLETE, semids=True)
 
 
 @pytest.fixture
 def b_trial(tmp_path, a_trial):
     spec = dataclasses.replace(SPEC_A, phase="B", quantizer_overrides={}, recommender_overrides=R,
-                               semids_from=str(a_trial), source={"study": "B-rqvae", "trial_number": 12})
-    return _trial(tmp_path / "toys" / "B-rqvae" / "trial_0012", spec)
+                               semids_from=str(a_trial), source={"study": "toys/B-rqvae", "trial_number": 12, "retry_of": None})
+    return write_trial(tmp_path / "toys" / "B-rqvae" / "trial_0012", spec, COMPLETE)
 
 
 def _confirm_a(a_trial, seed):
@@ -101,10 +88,10 @@ def test_a_final_of_a_phase_b_trial_fits_the_quantizer_config_of_its_phase_a_tri
     {"quantizer": "fsq"},
 ], ids=["phase-b-trial", "other-dataset", "other-quantizer"])
 def test_a_phase_b_final_refuses_sids_that_are_not_from_a_phase_a_trial_of_its_cell(tmp_path, change):
-    other = _trial(tmp_path / "toys" / "A-other" / "trial_0003", dataclasses.replace(SPEC_A, **change))
+    other = write_trial(tmp_path / "toys" / "A-other" / "trial_0003", dataclasses.replace(SPEC_A, **change), COMPLETE)
     b_spec = dataclasses.replace(SPEC_A, phase="B", quantizer_overrides={}, recommender_overrides=R,
                                  semids_from=str(other))
-    b_trial = _trial(tmp_path / "toys" / "B-rqvae" / "trial_0012", b_spec)
+    b_trial = write_trial(tmp_path / "toys" / "B-rqvae" / "trial_0012", b_spec, COMPLETE)
 
     with pytest.raises(ValueError, match=rf"{other} is no Phase A trial of toys / rqvae"):
         final_spec(b_trial, 1)
@@ -137,7 +124,7 @@ def test_a_rerun_from_a_folder_without_trial_json_is_refused_by_name(tmp_path):
     (None, "not written yet"),
 ], ids=["crash", "infeasible", "running"])
 def test_only_a_complete_trial_is_a_candidate(tmp_path, outcome, shown):
-    folder = _trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A, outcome)
+    folder = write_trial(tmp_path / "toys" / "A-rqvae" / "trial_0007", SPEC_A, outcome)
 
     with pytest.raises(ValueError, match=f"its outcome is {shown}"):
         confirm_spec(folder, 7, False)
@@ -145,7 +132,7 @@ def test_only_a_complete_trial_is_a_candidate(tmp_path, outcome, shown):
 
 @pytest.mark.parametrize("phase", ["confirm", "final"])
 def test_a_rerun_is_not_rerun_again(tmp_path, phase):
-    folder = _trial(tmp_path / "toys" / "rerun" / "trial_0007", dataclasses.replace(SPEC_A, phase=phase))
+    folder = write_trial(tmp_path / "toys" / "rerun" / "trial_0007", dataclasses.replace(SPEC_A, phase=phase), COMPLETE)
 
     with pytest.raises(ValueError, match=f"is a {phase} run"):
         final_spec(folder, 1)
@@ -263,9 +250,8 @@ NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 RERUN = dataclasses.replace(SPEC_A, phase="confirm", quantizer_seed=99, recommender_seed=99,
                             source={"from": "/search/toys/A-rqvae/trial_0007"})
 GPU_2080 = "NVIDIA GeForce RTX 2080 Ti"
-CRASH = {**COMPLETE, "status": "failed", "value": None, "failure_class": "crash", "error": "RuntimeError: CUDA error"}
-INFEASIBLE = {**COMPLETE, "status": "failed", "value": None, "failure_class": "infeasible",
-              "error": "CollisionOverflowError: too many collisions"}
+CRASH = make_outcome("failed", None, "crash", "RuntimeError: CUDA error")
+INFEASIBLE = make_outcome("failed", None, "infeasible", "CollisionOverflowError: too many collisions")
 
 
 def _job(dataset, kind, name, mtime, require_gpu=None):
@@ -291,32 +277,29 @@ def y(dataset):
     return _job(dataset, "confirm", "A-rqvae-t0007-s7.json", 200)
 
 
-def _stamp(path, minutes_ago, host="gpu1"):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    time = (NOW - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
-    path.write_text(json.dumps({"host": host, "pid": 1, "time": time}))
+def _foreign_stamp(path):
+    # the stamp of another worker (host gpu2, pid 1) at NOW, as when it wins a race for a claim or release
+    path.write_text(json.dumps({"host": "gpu2", "pid": 1, "time": NOW.isoformat(timespec="seconds")}))
 
 
 def _taken(job, attempt=0, minutes_ago=60, released=False):
-    _stamp(job.with_suffix(f".claim-{attempt}"), minutes_ago)
+    write_beat(job.with_suffix(f".claim-{attempt}"), NOW - timedelta(minutes=minutes_ago))
     if released:
-        _stamp(job.with_suffix(f".release-{attempt}"), minutes_ago)
+        write_beat(job.with_suffix(f".release-{attempt}"), NOW - timedelta(minutes=minutes_ago))
 
 
 def _rerun_trial(outcome):
-    return {"spec": RERUN.to_json(), "context": {}, "outcome": outcome}
+    return {"spec": RERUN.to_json(), "context": CONTEXT, "outcome": outcome}
 
 
 def _ended(job, attempt, outcome, beat_minutes_ago=600):
     """The run folder as the runner leaves it: trial.json with the outcome, a heartbeat that stopped at the end."""
-    folder = rerun_folder(job, attempt)
-    folder.mkdir(parents=True)
-    create_json(folder / "trial.json", _rerun_trial(outcome))
-    _stamp(folder / "heartbeat", beat_minutes_ago)
+    folder = write_trial(rerun_folder(job, attempt), RERUN, outcome)
+    write_beat(folder / "heartbeat", NOW - timedelta(minutes=beat_minutes_ago))
 
 
 def _beat(job, attempt, minutes_ago):
-    _stamp(rerun_folder(job, attempt) / "heartbeat", minutes_ago)
+    write_beat(rerun_folder(job, attempt) / "heartbeat", NOW - timedelta(minutes=minutes_ago))
 
 
 def _side_files(job):
@@ -350,7 +333,7 @@ def test_a_worker_that_loses_the_race_for_a_job_takes_the_next_one(dataset, x, y
 
     def other_worker_first(path, data):
         if path == x.with_suffix(".claim-0"):
-            _stamp(path, 0, host="gpu2")
+            _foreign_stamp(path)
         real_create_json(path, data)
     monkeypatch.setattr(queue, "create_json", Mock(side_effect=other_worker_first))
 
@@ -442,7 +425,7 @@ def test_a_releaser_that_loses_the_race_creates_nothing(dataset, x, monkeypatch)
 
     def other_releaser_first(path, data):
         if path == x.with_suffix(".release-0"):
-            _stamp(path, 0, host="gpu2")
+            _foreign_stamp(path)
         real_create_json(path, data)
     monkeypatch.setattr(queue, "create_json", Mock(side_effect=other_releaser_first))
 

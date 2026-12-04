@@ -1,6 +1,5 @@
 """Tests for search/study.py."""
 import dataclasses
-import json
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -10,10 +9,9 @@ from optuna.pruners import NopPruner
 from optuna.study import StudyDirection
 from optuna.trial import TrialState, create_trial
 
-from search.json_files import create_json
 from search.layout import trial_folder
-from search.spec import TrialSpec
 from search.study import init_study, load_study, make_sampler, open_storage, slots_left, uses_slot
+from tests.unit.search.builders import make_outcome, make_spec, write_beat, write_trial
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 # Phase A of RQ-KMeans: 2 × 2 = 4 points, enqueued in this order
@@ -21,26 +19,13 @@ GRID = {"input": ["l2", "center_l2"], "L": [2, 3]}
 GRID_POINTS = [{"input": "l2", "L": 2}, {"input": "l2", "L": 3},
                {"input": "center_l2", "L": 2}, {"input": "center_l2", "L": 3}]
 # the Phase A trial whose SIDs a toys / rqvae Phase B study trains on
-SOURCE = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 3e-4},
-                   recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                   run_test=False,
+SOURCE = make_spec(quantizer_overrides={"train.lr": 3e-4}, semids_from=None,  # it fitted its own SIDs
                    source={"study": "toys/A-rqvae", "trial_number": 3, "retry_of": None})
 
 
-@pytest.fixture(autouse=True)
-def quiet_optuna():
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-
 def _sid_source(folder, spec=SOURCE, semids=True):
-    # a complete trial folder as the runner leaves it: the head (spec, context), then the outcome
-    folder.mkdir(parents=True)
-    outcome = {"status": "complete", "value": 0.05, "failure_class": None, "error": None,
-               "timings": {"quantizer_seconds": 10, "recommender_seconds": 20, "test_seconds": None}}
-    create_json(folder / "trial.json", {"spec": spec.to_json(), "context": {}, "outcome": outcome})
-    if semids:
-        folder.joinpath("semids.pt").touch()
-    return folder
+    # a complete trial folder as the runner leaves it
+    return write_trial(folder, spec, make_outcome(), semids=semids)
 
 
 def _waiting(study):
@@ -235,9 +220,7 @@ def _study(budget):
 def _running(study, root, beat_age):
     trial = study.ask()
     folder = trial_folder(root / study.study_name, trial.number)
-    folder.mkdir(parents=True)
-    # the reaper reads only "time"; the heartbeat also writes host and pid
-    (folder / "heartbeat").write_text(json.dumps({"time": (NOW - beat_age).isoformat()}))
+    write_beat(folder / "heartbeat", NOW - beat_age)
 
 
 # trial                       | uses a slot | why

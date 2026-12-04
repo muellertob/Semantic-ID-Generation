@@ -44,11 +44,6 @@ ALL_POINTS = [(study, params) for study, params in REFERENCES.items()] \
     + [(("A", "rqkmeans"), point) for point in GRID_POINTS] + OTHER_POINTS
 
 
-@pytest.fixture(autouse=True)
-def quiet_optuna():
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-
 def overrides_of(study, params):
     return space(*study)(FixedTrial(params))
 

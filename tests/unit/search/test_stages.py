@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 
 from search import stages
 from search.config_io import write_resolved_config
-from search.spec import TrialSpec
+from tests.unit.search.builders import make_spec
 
 # Quantizer base used for every quantizer in these tests (patched in as its only config part):
 # | key                | base  | after quantizer() with SPEC and compile=False                       |
@@ -37,11 +37,10 @@ general:
   use_wandb: false
 """
 
-SPEC = TrialSpec(
-    dataset="toys", quantizer="rqvae", phase="A",
-    quantizer_overrides={"model.beta": 0.25}, recommender_overrides={"seq2seq.dropout": 0.2},
-    quantizer_seed=42, recommender_seed=7, semids_from=None, run_test=False,
-    source={"study": "toys.A.rqvae", "trial_number": 7, "retry_of": None},
+SPEC = make_spec(
+    dataset="toys", quantizer="rqvae", phase="A", quantizer_seed=42, run_test=False,
+    quantizer_overrides={"model.beta": 0.25}, recommender_overrides={"seq2seq.dropout": 0.2}, recommender_seed=7,
+    source={"study": "toys/A-rqvae", "trial_number": 7, "retry_of": None},
 )
 # Recommender base (patched in as its only config part):
 # | key                           | base  | after recommender_config() with SPEC and compile=False           |

@@ -10,26 +10,21 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState, create_trial
 
-from search.card import CardInfo, run_context
 from search.export import rerun_table, trial_table
-from search.json_files import create_json
 from search.queue import claim_next, queue_reruns, release
-from search.spec import TrialSpec
+from tests.unit.search.builders import CONTEXT, GPU, make_outcome, make_spec, write_beat, write_trial
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
-GPU = "NVIDIA GeForce RTX 3090"
-# a trial.json context as the worker writes it; the export takes host, card, compile and git from it
-CONTEXT = run_context(CardInfo(GPU, "GPU-1", (8, 6)), True, {"git_commit": "abc123", "git_status": []})
+# the builders' context is a trial.json context as the worker writes it; the export takes host, card, compile and git
+# from it: a fast compiled RTX 3090 on clean code at commit abc123
 HOST = CONTEXT["host"]  # this machine's name
 CARD = {"host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}
-SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"train.lr": 0.01},
-                   recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                   run_test=False, source={})
+SPEC_A = make_spec(quantizer_overrides={"train.lr": 0.01})
 
 
 def _outcome(status, value=None, failure_class=None, error=None, test_seconds=None):
-    return {"status": status, "value": value, "failure_class": failure_class, "error": error,
-            "timings": {"quantizer_seconds": 600.0, "recommender_seconds": 3600.0, "test_seconds": test_seconds}}
+    return make_outcome(status, value, failure_class, error, quantizer_seconds=600.0, recommender_seconds=3600.0,
+                        test_seconds=test_seconds)
 
 
 def _outcome_columns(status, failure_class=None, error=None):
@@ -53,14 +48,9 @@ def _add(study, state, value=None, params=None, user_attrs=None):
 
 
 def _folder(root, number, outcome, reaped=False, study="A-rqvae", context=CONTEXT):
-    folder = root / "toys" / study / f"trial_{number:04d}"
-    folder.mkdir(parents=True)
-    data = {"spec": SPEC_A.to_json(), "context": context}
-    if outcome is not None:
-        data["outcome"] = outcome
-    create_json(folder / "trial.json", data)
+    folder = write_trial(root / "toys" / study / f"trial_{number:04d}", SPEC_A, outcome, context=context)
     if reaped:
-        create_json(folder / "reaped", {"host": "gpu2", "pid": 1, "time": NOW.isoformat()})
+        write_beat(folder / "reaped", NOW)  # a reaper mark is a stamp, as a beat is
     return folder
 
 
@@ -284,20 +274,12 @@ def _rerun_row(**columns):
 
 
 def _source(root, study, number, spec):
-    folder = root / "toys" / study / f"trial_{number:04d}"
-    folder.mkdir(parents=True)
-    create_json(folder / "trial.json", {"spec": spec.to_json(), "context": CONTEXT,
-                                        "outcome": _outcome("complete", 0.45)})
-    return folder
+    return write_trial(root / "toys" / study / f"trial_{number:04d}", spec, _outcome("complete", 0.45))
 
 
 def _attempt(root, outcome):
     claimed = claim_next(root / "toys", GPU, NOW)
-    claimed.folder.mkdir(parents=True)
-    data = {"spec": claimed.spec.to_json(), "context": CONTEXT}
-    if outcome is not None:
-        data["outcome"] = outcome
-    create_json(claimed.folder / "trial.json", data)
+    write_trial(claimed.folder, claimed.spec, outcome)
 
 
 @pytest.fixture

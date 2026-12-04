@@ -17,8 +17,7 @@ from optuna.trial import TrialState
 
 from search.layout import trial_folder
 from search.reaper import reap
-
-optuna.logging.set_verbosity(optuna.logging.WARNING)
+from tests.unit.search.builders import write_beat
 
 NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
 SPACE = {"x": FloatDistribution(0.0, 1.0)}
@@ -31,10 +30,7 @@ def _running(study, params, user_attrs=None):
 
 
 def _beat(study_dir, number, minutes_ago):
-    folder = trial_folder(study_dir, number)
-    folder.mkdir(parents=True, exist_ok=True)
-    time = (NOW - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
-    (folder / "heartbeat").write_text(json.dumps({"host": "gpu1", "pid": 1, "time": time}))
+    write_beat(trial_folder(study_dir, number) / "heartbeat", NOW - timedelta(minutes=minutes_ago))
 
 
 def _states(study):

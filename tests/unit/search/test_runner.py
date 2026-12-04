@@ -19,15 +19,11 @@ from generate_semids import CollisionOverflowError
 from search import heartbeat, runner, stages
 from search.runner import TrialOutcome, run_trial
 from search.spec import TrialSpec
+from tests.unit.search.builders import make_spec
 
-optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-SPEC = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"model.beta": 0.25},
-                 recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None,
-                 run_test=False, source={"study": "toys.A.rqvae", "trial_number": 7})
-SPEC_B = TrialSpec(dataset="toys", quantizer="rqvae", phase="B", quantizer_overrides={}, recommender_overrides={},
-                   quantizer_seed=42, recommender_seed=42, semids_from="/search/toys/A-rqvae/trial_0003",
-                   run_test=False, source={})
+SPEC = make_spec(quantizer_overrides={"model.beta": 0.25}, run_test=False,
+                 source={"study": "toys/A-rqvae", "trial_number": 7, "retry_of": None})
+SPEC_B = make_spec(phase="B", semids_from="/search/toys/A-rqvae/trial_0003", source={})
 CONTEXT = {"host": "gpu1", "compile": False}
 
 RECOMMENDER_BASE_YAML = """\
