@@ -12,16 +12,15 @@ from pathlib import Path
 
 import optuna
 import pandas as pd
-from optuna.storages import JournalStorage
-from optuna.storages.journal import JournalFileBackend
 
-from search.layout import JOURNAL, REAP_MARK, study_parts, trial_folder, trial_number
+from search.layout import JOURNAL, REAP_MARK, study_name, study_parts, trial_folder, trial_number
 from search.queue import KINDS, job_status, list_jobs, read_job
+from search.study import open_storage
 from search.trial_files import COMPLETE, outcome_of, read_trial
 
 JOURNAL_ATTRS = ("number", "value", "datetime_start", "datetime_complete", "params", "user_attrs", "state")
-FOLDER_COLUMNS = ["outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "host",
-                  "gpu_name", "compile", "git_commit", "git_clean"]
+FOLDER_COLUMNS = ["outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds",
+                  "test_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean"]
 TRIAL_COLUMNS = ["dataset", "study", "phase", "quantizer", "number", "state", "value", "datetime_start",
                  "datetime_complete"]
 RERUN_COLUMNS = ["dataset", "kind", "source_study", "source_number", "seed", "require_gpu", "state", "attempts",
@@ -74,20 +73,21 @@ def _folders(parent: str | Path) -> list[Path]:
 
 def _study_rows(study_dir: Path, attr_types: dict[str, set[type]]) -> list[dict]:
     """The rows of one study; adds the Python types of its params and user attrs to `attr_types`."""
-    storage = JournalStorage(JournalFileBackend(str(study_dir / JOURNAL)))  # the lock is only taken by writers
+    storage = open_storage(study_dir)  # reads take no lock; only appends do
     names = optuna.get_all_study_names(storage)
     if not names:
         return []  # the journal exists before the study is written into it: no trial yet
-    if len(names) > 1:
-        raise ValueError(f"{study_dir / JOURNAL} holds the studies {names}; a study folder holds one")
-    study = optuna.load_study(study_name=names[0], storage=storage)
+    dataset, phase, quantizer = study_parts(study_dir)
+    expected = study_name(dataset, phase, quantizer)
+    if names != [expected]:  # a copied journal would label its trials with another folder's study
+        raise ValueError(f"{study_dir / JOURNAL} holds the studies {names}; its folder holds {expected} only")
+    study = optuna.load_study(study_name=expected, storage=storage)
     trials = study.trials_dataframe(JOURNAL_ATTRS)
     # read after trials_dataframe: a later read can only add trials, so every column above gets its types
     for trial in study.get_trials(deepcopy=False):
         for prefix, attrs in (("params_", trial.params), ("user_attrs_", trial.user_attrs)):
             for name, value in attrs.items():
                 attr_types.setdefault(prefix + name, set()).add(type(value))
-    dataset, phase, quantizer = study_parts(study_dir)
     rows = []
     for row in trials.to_dict("records"):
         folder = trial_folder(study_dir, row["number"])
@@ -118,5 +118,6 @@ def _folder_columns(trial: dict | None) -> dict:
     if outcome is not None:
         columns.update(outcome_status=outcome["status"], failure_class=outcome["failure_class"],
                        error=outcome["error"], quantizer_seconds=outcome["timings"]["quantizer_seconds"],
-                       recommender_seconds=outcome["timings"]["recommender_seconds"])
+                       recommender_seconds=outcome["timings"]["recommender_seconds"],
+                       test_seconds=outcome["timings"]["test_seconds"])
     return columns

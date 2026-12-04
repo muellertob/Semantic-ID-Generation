@@ -64,6 +64,24 @@ def test_a_stale_heartbeat_fails_the_trial_and_enqueues_its_parameters_once(stud
     assert _next_trial(study) == ({"x": 0.3}, {"retry_of": 0})
 
 
+def test_the_retry_waits_before_the_trial_is_told_fail(study, tmp_path, monkeypatch):
+    # a worker that asks between the two writes must get the retry: at the end of the budget a new trial would take
+    # the freed slot and the retry would wait for good; in a grid study the new trial would lie outside the grid
+    _running(study, {"x": 0.3})
+    _beat(tmp_path, 0, minutes_ago=16)
+    real_tell, at_tell = study.tell, []
+
+    def record_then_tell(*args, **kwargs):
+        at_tell.extend((t.state, t.system_attrs.get("fixed_params"), t.user_attrs) for t in study.get_trials())
+        return real_tell(*args, **kwargs)
+    monkeypatch.setattr(study, "tell", record_then_tell)
+
+    reaped = reap(study, tmp_path, NOW)
+
+    assert at_tell == [(TrialState.RUNNING, {"x": 0.3}, {}), (TrialState.WAITING, {"x": 0.3}, {"retry_of": 0})]
+    assert (reaped, _states(study)) == ([0], [TrialState.FAIL, TrialState.WAITING])
+
+
 # | heartbeat age | stale? | why                              |
 # |---------------|--------|----------------------------------|
 # | 14 min        | no     | inside the 15-minute grace       |
@@ -161,7 +179,7 @@ def test_a_parameter_set_gets_at_most_two_retries(study, tmp_path, caplog):
 
     assert (reaped, _states(study)) == ([2], [TrialState.FAIL] * 3)
     assert [record.getMessage() for record in caplog.records] == [
-        "trial 2 is stale: told FAIL", "trial 2 is not retried: its parameters had 2 retries"]
+        "trial 2 is not retried: its parameters had 2 retries", "trial 2 is stale: told FAIL"]
 
 
 def test_a_trial_that_died_before_drawing_its_enqueued_parameters_is_retried_with_them(study, tmp_path):
@@ -185,11 +203,12 @@ def test_a_trial_that_died_before_any_parameter_was_drawn_is_not_retried(study, 
 
     assert (reaped, _states(study)) == ([0], [TrialState.FAIL])
     assert [record.getMessage() for record in caplog.records] == [
-        "trial 0 is stale: told FAIL", "trial 0 is not retried: it died before any parameter was drawn"]
+        "trial 0 is not retried: it died before any parameter was drawn", "trial 0 is stale: told FAIL"]
 
 
-def test_a_trial_its_worker_completes_while_being_reaped_is_not_retried(study, tmp_path, monkeypatch):
-    # the beats did not arrive for 15 min, but the worker lived and tells COMPLETE between our read and our tell
+def test_a_trial_its_worker_completes_while_being_reaped_keeps_its_retry(study, tmp_path, monkeypatch, caplog):
+    # the beats did not arrive for 15 min, but the worker lived and tells COMPLETE between our enqueue and our tell;
+    # Optuna cannot tell a WAITING trial, so the retry runs once more: the accepted cost of enqueuing first
     trial = _running(study, {"x": 0.3})
     _beat(tmp_path, 0, minutes_ago=16)
     real_tell = study.tell
@@ -199,9 +218,13 @@ def test_a_trial_its_worker_completes_while_being_reaped_is_not_retried(study, t
         return real_tell(*args, **kwargs)
     monkeypatch.setattr(study, "tell", worker_completes_first)
 
-    reaped = reap(study, tmp_path, NOW)
+    with caplog.at_level(logging.WARNING, logger="search.reaper"):
+        reaped = reap(study, tmp_path, NOW)
 
-    assert (reaped, _states(study)) == ([], [TrialState.COMPLETE])
+    assert (reaped, _states(study)) == ([], [TrialState.COMPLETE, TrialState.WAITING])
+    assert [record.getMessage() for record in caplog.records] == [
+        "trial 0 was ended by its worker (COMPLETE); its retry stays enqueued"]
+    assert _next_trial(study) == ({"x": 0.3}, {"retry_of": 0})
 
 
 def test_a_tell_that_finds_the_trial_finished_does_not_stop_the_reaper(study, tmp_path, monkeypatch):
@@ -211,7 +234,7 @@ def test_a_tell_that_finds_the_trial_finished_does_not_stop_the_reaper(study, tm
     monkeypatch.setattr(study, "tell", Mock(side_effect=UpdateFinishedTrialError("finished")))
 
     assert reap(study, tmp_path, NOW) == []
-    assert _states(study) == [TrialState.RUNNING]
+    assert _states(study) == [TrialState.RUNNING, TrialState.WAITING]  # the tell was mocked; the retry stays
 
 
 @pytest.mark.parametrize("running", [True, False])

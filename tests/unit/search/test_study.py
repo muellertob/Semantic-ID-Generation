@@ -172,6 +172,16 @@ def test_init_refuses_an_existing_study_and_enqueues_nothing_more(tmp_path):
     assert _waiting(load_study(tmp_path, "toys", "A", "rqvae")) == [{"lr": 0.01}]
 
 
+def test_init_refuses_a_folder_with_trial_folders_of_an_earlier_study(tmp_path):
+    # the old journal was deleted: a new trial 0 would fail at the used trial_0000 and the export would show the old run
+    (tmp_path / "toys" / "A-rqvae" / "trial_0000").mkdir(parents=True)
+
+    with pytest.raises(ValueError, match="A-rqvae holds trial folders already: a new study's trials would collide"):
+        init_study(tmp_path, "toys", "A", "rqvae", 30, reference={"lr": 0.01})
+
+    assert not (tmp_path / "toys" / "A-rqvae" / "journal.log").exists()
+
+
 def test_a_grid_study_enqueues_every_grid_point_once(tmp_path):
     # each enqueued trial is taken by exactly one worker
     study = init_study(tmp_path, "toys", "A", "rqkmeans", 4, grid=GRID)

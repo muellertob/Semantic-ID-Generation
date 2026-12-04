@@ -3,7 +3,8 @@ The reaper: ends RUNNING trials whose worker died and enqueues their parameters 
 
 A dead worker never tells Optuna its trial ended, so the trial would stay RUNNING for good, holding a budget slot.
 A trial is stale when its heartbeat is older than GRACE, or, without one, when it started more than GRACE ago.
-The reaper tells FAIL and enqueues the same parameters as a new trial, at most MAX_RETRIES times per parameter set.
+The reaper enqueues the same parameters as a new trial, at most MAX_RETRIES times per parameter set, and then tells
+FAIL: the retry waits before the slot is freed, so a worker that asks in between gets the retry, not a new trial.
 
 Every worker reaps before it asks for a trial, so reapers can meet: only the one that creates <trial>/reaped acts.
 """
@@ -45,14 +46,20 @@ def reap(study: optuna.Study, study_dir: str | Path, now: datetime) -> list[int]
             create_json(folder / REAP_MARK, stamp(now))
         except FileExistsError:
             continue  # another reaper has this trial
+        # retry first, FAIL second: a worker that asks in between gets the retry, not a new trial
+        retried = enqueue_retry(study, trial)
         try:
             told = study.tell(trial.number, state=TrialState.FAIL, skip_if_finished=True)
-        except UpdateFinishedTrialError:  # its worker finished it between our read and our write
+        except UpdateFinishedTrialError:  # the worker's end reached the journal between Optuna's check and our write
+            told = None
+        # the worker ended the trial itself: COMPLETE, or a FAIL with its failure class (the reaper's FAIL has none)
+        worker_ended = told is None or told.state != TrialState.FAIL or FAILURE_ATTR in told.user_attrs
+        if worker_ended:
+            if retried:  # an enqueued trial cannot be withdrawn: an extra run, unless the worker crashed
+                ended = "unknown" if told is None else told.user_attrs.get(FAILURE_ATTR, told.state.name)
+                logger.warning("trial %d was ended by its worker (%s); its retry stays enqueued", trial.number, ended)
             continue
-        if told.state != TrialState.FAIL or FAILURE_ATTR in told.user_attrs:
-            continue  # its worker finished it after all (a worker's own FAIL carries its failure class)
         logger.warning("trial %d is stale: told FAIL", trial.number)
-        enqueue_retry(study, trial)
         reaped.append(trial.number)
     return reaped
 

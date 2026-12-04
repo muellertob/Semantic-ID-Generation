@@ -42,8 +42,8 @@ def init_study(root: str | Path, dataset: str, phase: str, quantizer: str, budge
                reference: dict | None = None, grid: dict[str, list] | None = None,
                semids_from: str | Path | None = None) -> optuna.Study:
     """
-    Create the study (ValueError if it exists) with its budget; Phase B records the Phase A trial whose SIDs it uses,
-    a complete trial of the same dataset and quantizer with its semids.pt.
+    Create the study (ValueError if it exists or its folder holds trial folders) with its budget; Phase B records
+    the Phase A trial whose SIDs it uses, a complete trial of the same dataset and quantizer with its semids.pt.
     Phase A of RQ-KMeans enqueues all points of its grid; any other study enqueues the reference, if given.
     """
     if phase not in ("A", "B"):
@@ -66,6 +66,9 @@ def init_study(root: str | Path, dataset: str, phase: str, quantizer: str, budge
     if semids_from is not None:
         sid_source(semids_from, dataset, quantizer)
     folder = study_dir(root, dataset, phase, quantizer)
+    # the runner refuses a used trial folder, so every new trial with an old folder's number would fail
+    if any(path.is_dir() for path in folder.glob("trial_*")):
+        raise ValueError(f"{folder} holds trial folders already: a new study's trials would collide with them")
     folder.mkdir(parents=True, exist_ok=True)
     try:
         study = optuna.create_study(storage=open_storage(folder), study_name=study_name(dataset, phase, quantizer),

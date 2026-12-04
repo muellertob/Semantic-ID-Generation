@@ -27,14 +27,14 @@ SPEC_A = TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overr
                    max_steps=100_000, run_test=False, source={})
 
 
-def _outcome(status, value=None, failure_class=None, error=None):
+def _outcome(status, value=None, failure_class=None, error=None, test_seconds=None):
     return {"status": status, "value": value, "failure_class": failure_class, "error": error,
-            "timings": {"quantizer_seconds": 600.0, "recommender_seconds": 3600.0, "test_seconds": None}}
+            "timings": {"quantizer_seconds": 600.0, "recommender_seconds": 3600.0, "test_seconds": test_seconds}}
 
 
 def _outcome_columns(status, failure_class=None, error=None):
     return {"outcome_status": status, "failure_class": failure_class, "error": error, "quantizer_seconds": 600.0,
-            "recommender_seconds": 3600.0}
+            "recommender_seconds": 3600.0, "test_seconds": None}
 
 
 def _study(root, dataset="toys", name="A-rqvae"):
@@ -71,7 +71,8 @@ def _row(of, number, state, /, **columns):
             "state": state, "value": None, "datetime_start": trial.datetime_start,
             "datetime_complete": trial.datetime_complete, "params_lr": None,
             **dict.fromkeys(["outcome_status", "failure_class", "error", "quantizer_seconds",
-                             "recommender_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean"]),
+                             "recommender_seconds", "test_seconds", "host", "gpu_name", "compile", "git_commit",
+                             "git_clean"]),
             "reaped": False, **columns}
 
 
@@ -91,13 +92,13 @@ def test_a_complete_trial_is_one_row_with_its_journal_and_folder_columns(tmp_pat
     assert (list(table.columns), _rows(table)) == (
         ["dataset", "study", "phase", "quantizer", "number", "state", "value", "datetime_start",
          "datetime_complete", "params_lr", "outcome_status", "failure_class", "error", "quantizer_seconds",
-         "recommender_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean", "reaped"],
+         "recommender_seconds", "test_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean", "reaped"],
         [{"dataset": "toys", "study": "A-rqvae", "phase": "A", "quantizer": "rqvae", "number": 0,
           "state": "COMPLETE", "value": 0.45, "datetime_start": trial.datetime_start,
           "datetime_complete": trial.datetime_complete, "params_lr": 0.01, "outcome_status": "complete",
           "failure_class": None, "error": None, "quantizer_seconds": 600.0, "recommender_seconds": 3600.0,
-          "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True,
-          "reaped": False}])
+          "test_seconds": None, "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123",
+          "git_clean": True, "reaped": False}])
 
 
 def test_every_optuna_trial_gets_a_row_with_or_without_a_folder(tmp_path):
@@ -188,8 +189,8 @@ def test_studies_with_different_parameters_share_one_table(tmp_path):
     assert (list(table.columns), _rows(table)) == (
         ["dataset", "study", "phase", "quantizer", "number", "state", "value", "datetime_start",
          "datetime_complete", "params_dropout", "params_lr", "outcome_status", "failure_class", "error",
-         "quantizer_seconds", "recommender_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean",
-         "reaped"],
+         "quantizer_seconds", "recommender_seconds", "test_seconds", "host", "gpu_name", "compile", "git_commit",
+         "git_clean", "reaped"],
         [_row(a, 0, "RUNNING", params_dropout=None, params_lr=0.01),
          _row(b, 0, "RUNNING", study="B-rqvae", phase="B", params_dropout=0.2, params_lr=None)])
 
@@ -247,7 +248,20 @@ def test_a_journal_with_two_studies_is_refused(tmp_path):
     storage = JournalStorage(JournalFileBackend(str(tmp_path / "toys" / "A-rqvae" / "journal.log")))
     optuna.create_study(storage=storage, study_name="toys/other")
 
-    with pytest.raises(ValueError, match="holds the studies"):
+    with pytest.raises(ValueError, match=re.escape(
+            "holds the studies ['toys/A-rqvae', 'toys/other']; its folder holds toys/A-rqvae only")):
+        trial_table(tmp_path)
+
+
+def test_a_journal_of_another_folders_study_is_refused(tmp_path):
+    # the journal of toys/A-rqvae copied to beauty: its rows would say beauty, and its trial folders are not there
+    folder = tmp_path / "beauty" / "A-rqvae"
+    folder.mkdir(parents=True)
+    storage = JournalStorage(JournalFileBackend(str(folder / "journal.log")))
+    optuna.create_study(storage=storage, study_name="toys/A-rqvae")
+
+    with pytest.raises(ValueError, match=re.escape(
+            "beauty/A-rqvae/journal.log holds the studies ['toys/A-rqvae']; its folder holds beauty/A-rqvae only")):
         trial_table(tmp_path)
 
 
@@ -264,7 +278,8 @@ def _rerun_row(**columns):
     return {"dataset": "toys", "kind": "final", "source_study": "A-rqvae", "source_number": 7, "seed": 7,
             "require_gpu": GPU, "state": "queued", "attempts": 0, "value": None,
             **dict.fromkeys(["outcome_status", "failure_class", "error", "quantizer_seconds",
-                             "recommender_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean"]),
+                             "recommender_seconds", "test_seconds", "host", "gpu_name", "compile", "git_commit",
+                             "git_clean"]),
             **columns}
 
 
@@ -291,18 +306,20 @@ def final_job(tmp_path):
 
 
 def test_a_done_rerun_job_is_one_row_with_its_attempt_folder_columns(tmp_path, final_job):
-    _attempt(tmp_path, _outcome("complete", 0.43))
+    # a final run tests its checkpoint: its cost includes the test
+    _attempt(tmp_path, _outcome("complete", 0.43, test_seconds=30.0))
 
     table = rerun_table(tmp_path, NOW)
 
     assert (list(table.columns), _rows(table)) == (
         ["dataset", "kind", "source_study", "source_number", "seed", "require_gpu", "state", "attempts", "value",
-         "outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "host",
-         "gpu_name", "compile", "git_commit", "git_clean"],
+         "outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "test_seconds",
+         "host", "gpu_name", "compile", "git_commit", "git_clean"],
         [{"dataset": "toys", "kind": "final", "source_study": "A-rqvae", "source_number": 7, "seed": 7,
           "require_gpu": GPU, "state": "done", "attempts": 1, "value": 0.43, "outcome_status": "complete",
           "failure_class": None, "error": None, "quantizer_seconds": 600.0, "recommender_seconds": 3600.0,
-          "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123", "git_clean": True}])
+          "test_seconds": 30.0, "host": HOST, "gpu_name": GPU, "compile": True, "git_commit": "abc123",
+          "git_clean": True}])
 
 
 def _three_crashes(root):
@@ -354,7 +371,7 @@ def test_an_empty_search_root_gives_two_empty_tables_with_their_columns(tmp_path
     assert (list(trials.columns), len(trials), list(reruns.columns), len(reruns)) == (
         ["dataset", "study", "phase", "quantizer", "number", "state", "value", "datetime_start",
          "datetime_complete", "outcome_status", "failure_class", "error", "quantizer_seconds",
-         "recommender_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean", "reaped"], 0,
+         "recommender_seconds", "test_seconds", "host", "gpu_name", "compile", "git_commit", "git_clean", "reaped"], 0,
         ["dataset", "kind", "source_study", "source_number", "seed", "require_gpu", "state", "attempts", "value",
-         "outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "host",
-         "gpu_name", "compile", "git_commit", "git_clean"], 0)
+         "outcome_status", "failure_class", "error", "quantizer_seconds", "recommender_seconds", "test_seconds",
+         "host", "gpu_name", "compile", "git_commit", "git_clean"], 0)
