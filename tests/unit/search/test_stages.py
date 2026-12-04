@@ -1,6 +1,6 @@
 """
 Tests for search/stages.py: each stage gets its merged config parts plus the spec's overrides plus the driver's keys
-(seed, paths, compile, W&B names) of that stage, the recommender and the test read the right SIDs, the stage
+(seed, paths, W&B names) of that stage, the recommender and the test read the right SIDs, the stage
 functions are called with those configs, the recommender gets the vocabulary, levels and saving rule the driver
 derives from the run, and a stage that leaves no meta file is an error. The stage functions are
 mocked; each mock writes the meta file the real function writes to general.meta_json.
@@ -18,17 +18,16 @@ from search.config_io import write_resolved_config
 from tests.unit.search.builders import make_spec
 
 # Quantizer base used for every quantizer in these tests (patched in as its only config part):
-# | key                | base  | after quantizer() with SPEC and compile=False                       |
+# | key                | base  | after quantizer() with SPEC                                         |
 # |--------------------|-------|---------------------------------------------------------------------|
 # | model.beta         | 6.0   | 0.25 (spec override)                                                |
 # | general.seed       | 10    | 42 (quantizer_seed; recommender_seed is 7, so a swap shows)         |
 # | general.use_wandb  | False | False (not a driver key, kept)                                      |
-# | general.compile    | -     | False (the worker's choice per card)                                |
 # | general.model_path | -     | <f>/checkpoints/quantizer.pt (inside the trial folder)              |
 # | general.meta_json  | -     | <f>/meta/quantizer.json (generate: meta/generate.json)              |
 # | general.wandb_dir  | -     | <f>/wandb                                                           |
 # | general.wandb_*    | -     | project sid-search-toys-quantizer, group A-rqvae (the study folder), |
-# |                    |       | name A-rqvae-trial_0007, tags [A, rqvae, eager]                     |
+# |                    |       | name A-rqvae-trial_0007, tags [A, rqvae]                            |
 QUANTIZER_BASE_YAML = """\
 model:
   beta: 6.0
@@ -43,11 +42,11 @@ SPEC = make_spec(
     source={"study": "toys/A-rqvae", "trial_number": 7, "retry_of": None},
 )
 # Recommender base (patched in as its only config part):
-# | key                           | base  | after recommender_config() with SPEC and compile=False           |
+# | key                           | base  | after recommender_config() with SPEC                              |
 # |-------------------------------|-------|-------------------------------------------------------------------|
 # | seq2seq.dropout               | 0.1   | 0.2 (spec override)                                               |
 # | general.seed                  | 10    | 7 (recommender_seed)                                              |
-# | general.compile               | True  | False (the card's choice wins over the base)                      |
+# | general.compile               | True  | True (a config key, not set by the driver)                        |
 # | general.use_wandb             | False | False (not a driver key, kept)                                    |
 # | general.run_name              | -     | "recommender" (so the checkpoint is checkpoints/recommender_best.pt) |
 # | general.recommender_model_dir | -     | <f>/checkpoints (inside the trial folder)                         |
@@ -110,9 +109,9 @@ def _expected_quantizer_config(folder, meta_name):
     return {
         "model": {"beta": 0.25},
         "general": {"seed": 42, "use_wandb": False, "model_path": f"{folder}/checkpoints/quantizer.pt",
-                    "meta_json": f"{folder}/meta/{meta_name}", "wandb_dir": f"{folder}/wandb", "compile": False,
+                    "meta_json": f"{folder}/meta/{meta_name}", "wandb_dir": f"{folder}/wandb",
                     "wandb_project": "sid-search-toys-quantizer", "wandb_group": "A-rqvae",
-                    "wandb_run_name": "A-rqvae-trial_0007", "wandb_tags": ["A", "rqvae", "eager"]},
+                    "wandb_run_name": "A-rqvae-trial_0007", "wandb_tags": ["A", "rqvae"]},
     }
 
 
@@ -181,6 +180,9 @@ def test_no_config_part_sets_a_driver_key(dataset, quantizer, tmp_path):
 # | rfsq               | model.quantizer_dropout         | 0.0 | 0.5                 | DAC's final choice        |
 # | every stage        | general.save_model              | True| -                   | driver key (unread by     |
 # |                    |                                 |     |                     | train_quantizer)          |
+# | every quantizer    | general.compile                 | -   | True                | shared part: every search |
+# |                    |                                 |     |                     | card compiles; unread by  |
+# |                    |                                 |     |                     | train_rqkmeans            |
 # | rqkmeans           | general.use_wandb               | -   | True                | shared part; unread       |
 # | rqkmeans           | general.wandb_log_artifacts     | -   | False               | shared part; unread       |
 # | rqkmeans           | general.wandb_entity            | -   | the W&B entity      | shared part; unread       |
@@ -226,9 +228,9 @@ def _old_config(path, overrides):
 @pytest.mark.parametrize("dataset, quantizer", PAIRS)
 def test_search_quantizer_config_is_the_old_default_run_up_to_the_named_differences(dataset, quantizer, tmp_path):
     old_path, defaults, _ = OLD_CONFIGS[(dataset, quantizer)]
-    added = {}
+    added = {"general.compile": True}
     if quantizer == "rqkmeans":
-        added = {**W_AND_B, "general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset]}
+        added.update({**W_AND_B, "general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset]})
     expected = _old_config(old_path, {**defaults, **DECIDED.get(quantizer, {}), **added})
     assert _merged(stages.config_parts(dataset, quantizer)[0], tmp_path) == expected
 
@@ -243,7 +245,7 @@ def test_search_recommender_config_is_the_old_reference_up_to_the_named_differen
 
 def test_neural_quantizer_trains_on_base_plus_overrides_plus_driver_keys(quantizer_mocks):
     folder, mocks = quantizer_mocks
-    stages.quantizer(SPEC, folder, compile=False)
+    stages.quantizer(SPEC, folder)
     assert mocks["train"].call_args_list == [call(str(folder / "configs" / "quantizer.yaml"))]
     assert _load(folder / "configs" / "quantizer.yaml") == _expected_quantizer_config(folder, "quantizer.json")
 
@@ -251,7 +253,7 @@ def test_neural_quantizer_trains_on_base_plus_overrides_plus_driver_keys(quantiz
 def test_generate_uses_the_training_config_with_its_own_meta_file(quantizer_mocks):
     # the SIDs must come from the config the quantizer was trained with
     folder, mocks = quantizer_mocks
-    stages.quantizer(SPEC, folder, compile=False)
+    stages.quantizer(SPEC, folder)
     assert mocks["generate"].call_args_list == [call(str(folder / "configs" / "generate.yaml"),
                                                      model_path=str(folder / "checkpoints" / "quantizer.pt"),
                                                      output_path=str(folder / "semids.pt"))]
@@ -260,17 +262,17 @@ def test_generate_uses_the_training_config_with_its_own_meta_file(quantizer_mock
 
 def test_neural_quantizer_returns_the_semids_path_and_both_metas(quantizer_mocks):
     folder, _ = quantizer_mocks
-    result = stages.quantizer(SPEC, folder, compile=False)
+    result = stages.quantizer(SPEC, folder)
     assert result == stages.QuantizerResult(folder / "semids.pt", QUANTIZER_META, GENERATE_META)
 
 
 def test_rqkmeans_writes_its_semids_while_fitting_and_skips_generate(quantizer_mocks):
     folder, mocks = quantizer_mocks
-    stages.quantizer(dataclasses.replace(SPEC, quantizer="rqkmeans"), folder, compile=False)
+    stages.quantizer(dataclasses.replace(SPEC, quantizer="rqkmeans"), folder)
     expected = _expected_quantizer_config(folder, "quantizer.json")
     expected["general"]["output_path"] = f"{folder}/semids.pt"
     expected["general"]["save_model"] = True  # train_rqkmeans requires the key
-    expected["general"]["wandb_tags"] = ["A", "rqkmeans", "eager"]  # the tag follows the spec
+    expected["general"]["wandb_tags"] = ["A", "rqkmeans"]  # the tag follows the spec
     assert mocks["rqkmeans"].call_args_list == [call(str(folder / "configs" / "quantizer.yaml"))]
     assert _load(folder / "configs" / "quantizer.yaml") == expected
     assert mocks["generate"].call_count == 0
@@ -279,7 +281,7 @@ def test_rqkmeans_writes_its_semids_while_fitting_and_skips_generate(quantizer_m
 def test_rqkmeans_quantizer_has_no_generate_meta(quantizer_mocks):
     # None in trial.json marks a stage that never ran, unlike an empty meta
     folder, _ = quantizer_mocks
-    result = stages.quantizer(dataclasses.replace(SPEC, quantizer="rqkmeans"), folder, compile=False)
+    result = stages.quantizer(dataclasses.replace(SPEC, quantizer="rqkmeans"), folder)
     assert result == stages.QuantizerResult(folder / "semids.pt", QUANTIZER_META, None)
 
 
@@ -288,7 +290,7 @@ def test_quantizer_with_semids_from_is_rejected(quantizer_mocks):
     folder, mocks = quantizer_mocks
     spec = dataclasses.replace(SPEC, quantizer_overrides={}, semids_from=SOURCE_TRIAL)
     with pytest.raises(ValueError) as excinfo:
-        stages.quantizer(spec, folder, compile=False)
+        stages.quantizer(spec, folder)
     assert str(excinfo.value) == f"the quantizer stage does not run when semids_from is set ({SOURCE_TRIAL})"
     assert [m.call_count for m in mocks.values()] == [0, 0, 0]
 
@@ -297,7 +299,7 @@ def test_quantizer_override_of_a_driver_key_is_rejected(quantizer_mocks):
     # the driver would overwrite it, so trial.json would state a seed that never ran
     folder, mocks = quantizer_mocks
     with pytest.raises(ValueError) as excinfo:
-        stages.quantizer(dataclasses.replace(SPEC, quantizer_overrides={"general.seed": 1}), folder, compile=False)
+        stages.quantizer(dataclasses.replace(SPEC, quantizer_overrides={"general.seed": 1}), folder)
     assert str(excinfo.value) == "quantizer_overrides must not set driver keys: ['general.seed']"
     assert [m.call_count for m in mocks.values()] == [0, 0, 0]
 
@@ -308,7 +310,7 @@ def test_a_quantizer_stage_call_that_writes_no_meta_is_an_error(quantizer_mocks,
     folder, mocks = quantizer_mocks
     mocks[silent].side_effect = None
     with pytest.raises(RuntimeError) as excinfo:
-        stages.quantizer(SPEC, folder, compile=False)
+        stages.quantizer(SPEC, folder)
     assert str(excinfo.value) == f"the stage finished without writing its meta file {folder / 'meta' / meta_name}"
 
 
@@ -328,7 +330,7 @@ def _on_validation(record):
 
 
 def _recommender(spec, folder):
-    return stages.recommender(spec, folder, stages.recommender_config(spec, folder, compile=False), _on_validation)
+    return stages.recommender(spec, folder, stages.recommender_config(spec, folder), _on_validation)
 
 
 @pytest.fixture
@@ -355,12 +357,12 @@ def source_trial(tmp_path):
 def _expected_recommender_config(folder, meta_name, save_model=False):
     return {
         "seq2seq": {"dropout": 0.2, "codebook_size": 256, "codebook_layers": 3},
-        "general": {"seed": 7, "compile": False, "use_wandb": False, "meta_json": f"{folder}/meta/{meta_name}",
+        "general": {"seed": 7, "compile": True, "use_wandb": False, "meta_json": f"{folder}/meta/{meta_name}",
                     "save_model": save_model,
                     "run_name": "recommender", "recommender_model_dir": f"{folder}/checkpoints",
                     "wandb_dir": f"{folder}/wandb", "wandb_project": "sid-search-toys-recommender",
                     "wandb_group": "A-rqvae", "wandb_run_name": "A-rqvae-trial_0007",
-                    "wandb_tags": ["A", "rqvae", "eager"]},
+                    "wandb_tags": ["A", "rqvae"]},
     }
 
 
@@ -387,7 +389,7 @@ def test_recommender_saves_its_checkpoint_only_when_the_run_is_tested(recommende
     # the search selects on validation; only tested reruns need the checkpoint
     folder, _ = recommender_mocks
     spec = dataclasses.replace(SPEC, run_test=run_test)
-    assert _load(stages.recommender_config(spec, folder, compile=False)) == _expected_recommender_config(
+    assert _load(stages.recommender_config(spec, folder)) == _expected_recommender_config(
         folder, "recommender.json", save_model=run_test)
 
 
@@ -421,7 +423,7 @@ def test_recommender_vocabulary_is_the_codes_per_level_of_the_sid_sources_quanti
     # the recommender must embed exactly the codes the SIDs can hold
     folder, _ = recommender_mocks
     _write_quantizer_config(folder, {**model, "codebook_layers": 3})
-    seq2seq = _load(stages.recommender_config(SPEC, folder, compile=False))["seq2seq"]
+    seq2seq = _load(stages.recommender_config(SPEC, folder))["seq2seq"]
     assert seq2seq == {"dropout": 0.2, "codebook_size": codes, "codebook_layers": 3}
 
 
@@ -429,7 +431,7 @@ def test_recommender_levels_are_the_levels_of_the_sid_sources_quantizer(recommen
     # the L ablation changes the levels in Stage 1 only; train_seq2seq would default to 3 silently
     folder, _ = recommender_mocks
     _write_quantizer_config(folder, {"codebook_size": 256, "codebook_layers": 4})
-    seq2seq = _load(stages.recommender_config(SPEC, folder, compile=False))["seq2seq"]
+    seq2seq = _load(stages.recommender_config(SPEC, folder))["seq2seq"]
     assert seq2seq == {"dropout": 0.2, "codebook_size": 256, "codebook_layers": 4}
 
 
@@ -440,7 +442,7 @@ def test_recommender_shape_comes_from_the_semids_from_trial_not_from_its_own_fol
     # 2^8 = 256 codes per level and 3 levels, both read from the source trial
     _write_quantizer_config(source, {"level_list": [2, 2, 2, 2, 2, 2, 2, 2], "codebook_layers": 3})
     spec = dataclasses.replace(SPEC, quantizer_overrides={}, semids_from=str(source))
-    seq2seq = _load(stages.recommender_config(spec, folder, compile=False))["seq2seq"]
+    seq2seq = _load(stages.recommender_config(spec, folder))["seq2seq"]
     assert seq2seq == {"dropout": 0.2, "codebook_size": 256, "codebook_layers": 3}
 
 
@@ -450,7 +452,7 @@ def test_recommender_without_a_sid_source_config_is_an_error_and_writes_nothing(
     source = tmp_path / "A-rqvae" / "trial_0003"
     spec = dataclasses.replace(SPEC, quantizer_overrides={}, semids_from=str(source))
     with pytest.raises(FileNotFoundError) as excinfo:
-        stages.recommender_config(spec, folder, compile=False)
+        stages.recommender_config(spec, folder)
     assert str(excinfo.value) == f"the SID source has no quantizer config: {source / 'configs' / 'quantizer.yaml'}"
     assert not (folder / "configs" / "recommender.yaml").exists()
 
@@ -465,14 +467,6 @@ def test_recommender_override_of_a_driver_key_is_rejected(recommender_mocks):
     assert [m.call_count for m in mocks.values()] == [0, 0]
 
 
-def test_a_compiled_recommender_is_tagged_compile(recommender_mocks):
-    folder, _ = recommender_mocks
-    expected = _expected_recommender_config(folder, "recommender.json")
-    expected["general"].update(compile=True, wandb_tags=["A", "rqvae", "compile"])
-
-    assert _load(stages.recommender_config(SPEC, folder, compile=True)) == expected
-
-
 def test_a_rerun_is_grouped_by_its_source_trial(recommender_mocks, source_trial):
     # the seeds of one candidate stand together in W&B; the phase tag tells confirmation from final runs
     folder, _ = recommender_mocks
@@ -480,11 +474,11 @@ def test_a_rerun_is_grouped_by_its_source_trial(recommender_mocks, source_trial)
 
     expected = _expected_recommender_config(rerun, "recommender.json")
     expected["general"].update(wandb_group="A-rqvae-t0007", wandb_run_name="A-rqvae-t0007-seed_7",
-                               wandb_tags=["confirm", "rqvae", "eager"])
+                               wandb_tags=["confirm", "rqvae"])
 
     spec = dataclasses.replace(SPEC, phase="confirm", quantizer_overrides={}, semids_from=source_trial)
 
-    assert _load(stages.recommender_config(spec, rerun, compile=False)) == expected
+    assert _load(stages.recommender_config(spec, rerun)) == expected
 
 
 @pytest.mark.parametrize("key", ["general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
@@ -494,7 +488,7 @@ def test_recommender_override_of_a_derived_key_is_rejected(recommender_mocks, ke
     # the driver names the run and derives its shape and saving rule; trial.json must not state others than ran
     folder, _ = recommender_mocks
     with pytest.raises(ValueError) as excinfo:
-        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides={key: "x"}), folder, compile=False)
+        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides={key: "x"}), folder)
     assert str(excinfo.value) == f"recommender_overrides must not set driver keys: ['{key}']"
 
 
@@ -509,7 +503,7 @@ def test_recommender_override_of_the_checkpoint_metric_is_rejected(recommender_m
     # report values on another scale than the study's other trials
     folder, _ = recommender_mocks
     with pytest.raises(ValueError) as excinfo:
-        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides=overrides), folder, compile=False)
+        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides=overrides), folder)
     assert str(excinfo.value) == f"recommender_overrides must not set the checkpoint metric: {named}"
     assert not (folder / "configs" / "recommender.yaml").exists()
 

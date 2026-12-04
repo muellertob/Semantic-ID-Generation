@@ -16,22 +16,21 @@ from search.spec import TrialSpec
 INFEASIBLE_ATTR = "infeasible"
 
 
-def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | optuna.trial.FixedTrial, *,
-              compile: bool) -> float:
+def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | optuna.trial.FixedTrial) -> float:
     """Run the stages of `spec` in a new `folder` and return the best validation value."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=False)  # never overwrite an earlier run
     try:
-        return _run_stages(spec, folder, trial, compile)
+        return _run_stages(spec, folder, trial)
     except CollisionOverflowError as error:
         trial.set_user_attr(INFEASIBLE_ATTR, True)
         raise optuna.TrialPruned(str(error)) from error
 
 
-def _run_stages(spec: TrialSpec, folder: Path, trial, compile: bool) -> float:
+def _run_stages(spec: TrialSpec, folder: Path, trial) -> float:
     if spec.semids_from is None:
-        stages.quantizer(spec, folder, compile)
-    config = stages.recommender_config(spec, folder, compile)
+        stages.quantizer(spec, folder)
+    config = stages.recommender_config(spec, folder)
     name, k = train_seq2seq.get_checkpoint_metric(OmegaConf.load(config))
     metric = f"{name}@{k}"
     best = []  # the trainer's best checkpoint value after each validation

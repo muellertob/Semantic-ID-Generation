@@ -80,7 +80,7 @@ def study():
 
 
 def _run(spec, folder, trial):
-    return run_trial(spec, folder, trial, compile=False)
+    return run_trial(spec, folder, trial)
 
 
 def test_a_complete_run_is_worth_the_best_validation_value(mocks, folder, study):

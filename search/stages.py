@@ -2,7 +2,7 @@
 The stage calls of one search trial.
 
 Each stage first writes its resolved config to <trial>/configs/ (so the trial folder records what ran) and is
-then called as a function in the worker process. The driver keys (seed, paths, compile, W&B names, saving, and the
+then called as a function in the worker process. The driver keys (seed, paths, W&B names, saving, and the
 vocabulary and levels of the SID source) are set here and only here; a spec override may not set them, so the resolved
 configs cannot state another seed, path or SID shape than the one used.
 
@@ -34,7 +34,7 @@ SEARCH_CONFIGS = REPO_ROOT / "config" / "search"
 
 CHECKPOINT_METRIC = "seq2seq.checkpoint_metric"  # the objective; set by the search config only
 DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "general.meta_json",
-               "general.run_name", "general.recommender_model_dir", "general.wandb_dir", "general.compile",
+               "general.run_name", "general.recommender_model_dir", "general.wandb_dir",
                "general.wandb_project", "general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
                "general.save_model", "seq2seq.codebook_size", "seq2seq.codebook_layers")
 
@@ -63,7 +63,7 @@ def config_parts(dataset: str, quantizer: str) -> tuple[list[Path], list[Path]]:
             [*shared, recommender / "tiger.yaml", recommender / f"{dataset}.yaml"])
 
 
-def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerResult:
+def quantizer(spec: TrialSpec, folder: str | Path) -> QuantizerResult:
     """
     Fit the quantizer of `spec` and write the SIDs to <folder>/semids.pt.
 
@@ -81,8 +81,7 @@ def quantizer(spec: TrialSpec, folder: str | Path, compile: bool) -> QuantizerRe
         "general.model_path": str(folder / "checkpoints" / "quantizer.pt"),
         "general.meta_json": str(quantizer_meta),
         "general.wandb_dir": str(folder / "wandb"),
-        "general.compile": compile,
-        **_wandb_keys(spec, folder, compile, "quantizer"),
+        **_wandb_keys(spec, folder, "quantizer"),
     }
 
     if spec.quantizer == "rqkmeans":
@@ -133,7 +132,7 @@ def _sid_shape(spec: TrialSpec, folder: str | Path) -> dict:
     return {"seq2seq.codebook_size": codes, "seq2seq.codebook_layers": model.codebook_layers}
 
 
-def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Path:
+def recommender_config(spec: TrialSpec, folder: str | Path) -> Path:
     """Write the resolved recommender config of `spec` to <folder>/configs/recommender.yaml and return its path."""
     _reject_driver_keys("recommender_overrides", spec.recommender_overrides)
     _reject_checkpoint_metric(spec.recommender_overrides)
@@ -147,8 +146,7 @@ def recommender_config(spec: TrialSpec, folder: str | Path, compile: bool) -> Pa
         "general.run_name": "recommender",
         "general.recommender_model_dir": str(folder / "checkpoints"),
         "general.wandb_dir": str(folder / "wandb"),
-        "general.compile": compile,
-        **_wandb_keys(spec, folder, compile, "recommender"),
+        **_wandb_keys(spec, folder, "recommender"),
     }
     return _write(parts, spec.recommender_overrides, driver, folder / "configs" / "recommender.yaml")
 
@@ -179,13 +177,13 @@ def _write(parts: list[Path], overrides: dict, driver: dict, dest: Path) -> Path
     return write_resolved_config(parts, {**overrides, **driver}, dest, allow_new=DRIVER_KEYS)
 
 
-def _wandb_keys(spec: TrialSpec, folder: Path, compile: bool, stage: str) -> dict:
+def _wandb_keys(spec: TrialSpec, folder: Path, stage: str) -> dict:
     folder = folder.absolute()  # both names from the same path, also for a relative folder
     group = folder.parent.name
     return {"general.wandb_project": f"sid-search-{spec.dataset}-{stage}",
             "general.wandb_group": group,
             "general.wandb_run_name": f"{group}-{folder.name}",  # no "/": it also names W&B artifacts
-            "general.wandb_tags": [spec.phase, spec.quantizer, "compile" if compile else "eager"]}
+            "general.wandb_tags": [spec.phase, spec.quantizer]}
 
 
 def _recommender_meta(folder: Path) -> Path:

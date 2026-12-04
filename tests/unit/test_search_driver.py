@@ -1,6 +1,10 @@
 """
-Tests for search_driver.py on journals in tmp_path, with the repo's search configs.
+Tests for search_driver.py on journals in tmp_path, with the repo's search configs; work runs with the runner and git
+mocked.
 """
+import socket
+from unittest.mock import Mock
+
 import optuna
 import pytest
 from optuna.distributions import CategoricalDistribution, FloatDistribution
@@ -8,8 +12,10 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState
 
+import search_driver
 from search import spaces
-from search_driver import init, storage
+from search.spec import TrialSpec
+from search_driver import init, storage, work
 
 # the protocol's references (search_protocol.md), written out so a changed reference fails here
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
@@ -120,3 +126,187 @@ def test_a_study_whose_trials_could_not_run_is_refused_before_any_journal(tmp_pa
         init(tmp_path, dataset, phase, "rqvae", a_trial=a_trial)
 
     assert list(tmp_path.rglob("journal.log")) == []
+
+
+# ---- work -------------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def run_trial(monkeypatch):
+    """The runner, mocked; a test sets its outcomes (values or exceptions) as side_effect."""
+    mock = Mock(return_value=0.05)
+    monkeypatch.setattr(search_driver.runner, "run_trial", mock)
+    return mock
+
+
+@pytest.fixture
+def git(monkeypatch):
+    """A clean tree at commit abc; a test sets `status` for uncommitted changes."""
+    state = {"status": ""}
+    # keyed by the whole command, so a check that also counted untracked files would find no answer
+    monkeypatch.setattr(search_driver, "_git", lambda *args: {
+        ("status", "--porcelain", "--untracked-files=no"): state["status"], ("rev-parse", "HEAD"): "abc\n"}[args])
+    return state
+
+
+@pytest.fixture
+def cleaned(monkeypatch):
+    """W&B and the torch clean-up calls, mocked; no W&B run is open unless a test opens one."""
+    found = {"wandb": Mock(run=None), "empty_cache": Mock(), "reset": Mock()}
+    monkeypatch.setattr(search_driver, "wandb", found["wandb"])
+    monkeypatch.setattr(search_driver.torch.cuda, "empty_cache", found["empty_cache"])
+    monkeypatch.setattr(search_driver.torch.compiler, "reset", found["reset"])
+    return found
+
+
+def _states(study):
+    return [trial.state for trial in study.trials]
+
+
+def _work(tmp_path, phase="A", quantizer="rqvae"):
+    work(tmp_path, "toys", phase, quantizer)
+    return optuna.load_study(study_name=f"{phase}-{quantizer}", storage=_journal(tmp_path / "toys"))
+
+
+def test_a_worker_stops_at_the_budget_of_complete_and_pruned_trials(tmp_path, run_trial, git, cleaned, monkeypatch):
+    # infeasible (pruned) counts, a crash does not: the budget of 3 is reached at the fourth trial
+    monkeypatch.setitem(search_driver.TRIALS, "A", 3)
+    init(tmp_path, "toys", "A", "rqvae")
+    run_trial.side_effect = [0.1, RuntimeError("boom"), optuna.TrialPruned(), 0.2]
+
+    study = _work(tmp_path)
+
+    assert _states(study) == [TrialState.COMPLETE, TrialState.FAIL, TrialState.PRUNED, TrialState.COMPLETE]
+
+
+def test_a_worker_stops_after_three_failed_trials_in_a_row(tmp_path, run_trial, git, cleaned):
+    # the complete third trial resets the count; the budget of 30 is never reached
+    init(tmp_path, "toys", "A", "rqvae")
+    run_trial.side_effect = [RuntimeError("1"), RuntimeError("2"), 0.1, RuntimeError("4"), RuntimeError("5"),
+                             RuntimeError("6")]
+
+    study = _work(tmp_path)
+
+    assert _states(study) == [TrialState.FAIL, TrialState.FAIL, TrialState.COMPLETE] + [TrialState.FAIL] * 3
+
+
+def test_an_rqkmeans_worker_runs_one_enqueued_point(tmp_path, run_trial, git, cleaned):
+    init(tmp_path, "toys", "A", "rqkmeans")
+
+    _work(tmp_path, quantizer="rqkmeans")
+    study = _work(tmp_path, quantizer="rqkmeans")
+
+    # two workers, two points: the other two still wait; points are taken in the order init enqueued them
+    assert _states(study) == [TrialState.COMPLETE] * 2 + [TrialState.WAITING] * 2
+    assert [call.args[0].quantizer_overrides for call in run_trial.call_args_list] == [
+        {"data.input_normalization": "l2", "model.normalize_residuals": True},
+        {"data.input_normalization": "l2", "model.normalize_residuals": False}]
+
+
+def test_an_rqkmeans_worker_without_a_waiting_point_runs_nothing(tmp_path, run_trial, git, cleaned):
+    init(tmp_path, "toys", "A", "rqkmeans")
+    for _ in range(4):
+        _work(tmp_path, quantizer="rqkmeans")
+
+    with pytest.raises(ValueError) as raised:
+        _work(tmp_path, quantizer="rqkmeans")
+
+    assert str(raised.value) == "A-rqkmeans of toys has no waiting point"
+
+    assert run_trial.call_count == 4
+
+
+def test_a_phase_a_trial_fits_the_sampled_quantizer_with_the_search_seed(tmp_path, run_trial, git, cleaned,
+                                                                        monkeypatch):
+    monkeypatch.setitem(search_driver.TRIALS, "A", 1)
+    init(tmp_path, "toys", "A", "rqvae")  # trial 0 is the reference: lr 1e-2, beta 0.25, latent 32
+
+    _work(tmp_path)
+
+    [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
+    assert spec == TrialSpec(
+        dataset="toys", quantizer="rqvae", phase="A",
+        quantizer_overrides={"train.learning_rate": 1e-2, "model.beta": 0.25, "model.latent_dimension": 32},
+        recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None, run_test=False, source={})
+    assert folder == tmp_path / "toys" / "A-rqvae" / "trial_0000"
+
+
+def test_a_phase_b_trial_trains_on_the_sids_of_its_phase_a_trial(tmp_path, run_trial, git, cleaned, monkeypatch):
+    # trial 7 of Phase A is the source; Phase B's own trial numbers start at 1 after the added trial 0
+    _phase_a_with(tmp_path, *[(0.01, TrialState.COMPLETE)] * 8)
+    init(tmp_path, "toys", "B", "rqvae", a_trial=7)
+    # enqueued so the trial's overrides are known: the reference's
+    optuna.load_study(study_name="B-rqvae", storage=_journal(tmp_path / "toys")).enqueue_trial(RECOMMENDER_REFERENCE)
+    monkeypatch.setitem(search_driver.TRIALS, "B", 2)  # the added trial 0 and one run
+
+    _work(tmp_path, phase="B")
+
+    [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
+    assert spec == TrialSpec(
+        dataset="toys", quantizer="rqvae", phase="B", quantizer_overrides={},
+        recommender_overrides={"seq2seq.learning_rate": 5e-4, "seq2seq.dropout": 0.1, "seq2seq.weight_decay": 1e-6,
+                               "seq2seq.d_model": 128, "seq2seq.d_ff": 1024, "seq2seq.num_heads": 6},
+        quantizer_seed=42, recommender_seed=42, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0007"),
+        run_test=False, source={})
+    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001"
+
+
+def test_a_trial_records_its_host_gpu_and_commit(tmp_path, run_trial, git, cleaned, monkeypatch):
+    monkeypatch.setitem(search_driver.TRIALS, "A", 1)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    init(tmp_path, "toys", "A", "rqvae")
+
+    study = _work(tmp_path)
+
+    assert study.trials[0].user_attrs == {"host": socket.gethostname(), "gpu": "3", "commit": "abc"}
+
+
+def test_a_dirty_tree_runs_no_trial(tmp_path, run_trial, git, cleaned):
+    git["status"] = " M search/runner.py"
+    init(tmp_path, "toys", "A", "rqvae")
+
+    with pytest.raises(RuntimeError) as raised:
+        _work(tmp_path)
+
+    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/runner.py"
+
+    run_trial.assert_not_called()
+    assert _states(optuna.load_study(study_name="A-rqvae", storage=_journal(tmp_path / "toys"))) == \
+        [TrialState.WAITING]
+
+
+def _crash_with_open_run_then_finish(wandb):
+    """Runner outcomes: trial 0 crashes with its W&B run open, trial 1 ends normally."""
+    outcomes = iter(["crash", 0.1])
+
+    def run(*args):
+        outcome = next(outcomes)
+        if outcome == "crash":
+            wandb.run = Mock()
+            raise RuntimeError("boom")
+        return outcome
+    return run
+
+
+def test_a_wandb_run_left_open_by_a_crash_is_finished_as_failed(tmp_path, run_trial, git, cleaned, monkeypatch):
+    # budget 1: the crash does not count, so the worker runs trial 1 too
+    monkeypatch.setitem(search_driver.TRIALS, "A", 1)
+    init(tmp_path, "toys", "A", "rqvae")
+    wandb = cleaned["wandb"]
+    wandb.finish.side_effect = lambda exit_code: setattr(wandb, "run", None)
+    run_trial.side_effect = _crash_with_open_run_then_finish(wandb)
+
+    _work(tmp_path)
+
+    # once: after trial 1 no run is open
+    wandb.finish.assert_called_once_with(exit_code=1)
+
+
+def test_the_cuda_cache_and_the_compiler_are_reset_after_every_trial(tmp_path, run_trial, git, cleaned, monkeypatch):
+    # budget 1: the crash does not count, so the worker runs two trials
+    monkeypatch.setitem(search_driver.TRIALS, "A", 1)
+    init(tmp_path, "toys", "A", "rqvae")
+    run_trial.side_effect = [RuntimeError("boom"), 0.1]
+
+    _work(tmp_path)
+
+    assert (cleaned["empty_cache"].call_count, cleaned["reset"].call_count) == (2, 2)
