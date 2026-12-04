@@ -9,11 +9,9 @@ from datetime import datetime, timezone
 import optuna
 import pytest
 
-from search import runner
 from search.heartbeat import read_stamp
-from search.runner import run_trial
 from search.spec import TrialSpec
-from tests.unit.search.builders import CONTEXT, make_outcome, make_spec, write_beat, write_trial
+from tests.unit.search.builders import make_outcome, make_spec, write_beat
 
 T = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -52,19 +50,6 @@ def test_a_misspelled_spec_field_is_refused():
 ], ids=["complete", "crash"])
 def test_an_outcome_has_the_runners_shape(built, written):
     assert built == written
-
-
-def test_write_trial_writes_the_trial_json_the_runner_writes(tmp_path, monkeypatch):
-    # the runner with its stages replaced: it completes with 0.45 after a 10 s quantizer and a 20 s recommender
-    def stages_completing(spec, folder, trial, compile, timings):
-        timings.update(quantizer_seconds=10, recommender_seconds=20)
-        return 0.45
-    monkeypatch.setattr(runner, "_run_stages", stages_completing)
-    run_trial(make_spec(), tmp_path / "run", None, compile=True, context=CONTEXT)
-
-    built = write_trial(tmp_path / "built", make_spec(), make_outcome(value=0.45))
-
-    assert json.loads((built / "trial.json").read_text()) == json.loads((tmp_path / "run" / "trial.json").read_text())
 
 
 def test_write_beat_writes_what_the_heartbeat_writes(tmp_path):

@@ -3,8 +3,8 @@ The stage calls of one search trial.
 
 Each stage first writes its resolved config to <trial>/configs/ (so the trial folder records what ran) and is
 then called as a function in the worker process. The driver keys (seed, paths, compile, W&B names, saving, and the
-vocabulary and levels of the SID source) are set here and only here; a spec override may not set them, so trial.json
-cannot state another seed, path or SID shape than the one used.
+vocabulary and levels of the SID source) are set here and only here; a spec override may not set them, so the resolved
+configs cannot state another seed, path or SID shape than the one used.
 
 W&B: one project per dataset and stage, sid-search-<dataset>-quantizer and -recommender (each with its own
 metrics). The group is the folder's parent (the study of a search trial, the source trial of a rerun) and the run name
