@@ -7,8 +7,6 @@ The reference dicts are the search-config defaults as Optuna params; RQ-KMeans h
 the default.
 """
 import dataclasses
-import hashlib
-import json
 from typing import Callable
 
 import optuna
@@ -104,11 +102,3 @@ def reference(phase: str, quantizer: str) -> dict | None:
 def grid(phase: str, quantizer: str) -> dict[str, list] | None:
     key = _key(phase, quantizer)
     return {name: list(values) for name, values in RQKMEANS.items()} if key == "rqkmeans" else None
-
-
-def fingerprint(phase: str, quantizer: str) -> str:
-    """Hash of exactly the dicts the space reads, so a changed search space shows in a study's record."""
-    key = _key(phase, quantizer)
-    read = {"rqvae": [RQVAE], "fsq": [FSQ, LEVELS], "rfsq": [RFSQ, LEVELS], "rqkmeans": [RQKMEANS],
-            "recommender": [RECOMMENDER, SIZES]}[key]
-    return hashlib.sha256(json.dumps(read, sort_keys=True).encode()).hexdigest()

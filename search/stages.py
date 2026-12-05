@@ -1,21 +1,21 @@
 """
-The stage calls of one search trial.
+One search trial or rerun in its own folder: its spec, the stages and run_trial.
 
-Each stage first writes its resolved config to <trial>/configs/ (so the trial folder records what ran) and is
-then called as a function in the worker process. The driver keys (seed, paths, W&B names, saving, and the
-vocabulary and levels of the SID source) are set here and only here; a spec override may not set them, so the resolved
-configs cannot state another seed, path or SID shape than the one used.
+Each stage writes its resolved config to <trial>/configs/, then runs in this process. The driver keys (seed, paths,
+W&B names, whether the model is saved, and the vocabulary and levels of the SIDs) are set only here and win over the
+spec's overrides.
 
-W&B: one project per dataset and stage, sid-search-<dataset>-quantizer and -recommender (each with its own
-metrics). The group is the folder's parent (the study of a search trial, the source trial of a rerun) and the run name
-<group>-<folder>; both are the same in the two projects, so a trial's two runs carry one name. RQ-KMeans fits
-without W&B, so the W&B keys of its quantizer stage stay unused.
+W&B has one project per dataset and stage (sid-search-<dataset>-quantizer, sid-search-<dataset>-recommender). A run's
+group is the name of the trial folder's parent (the study, or final-<quantizer>) and its name <group>-<folder>, so
+the two runs of a trial share one name.
 """
 import dataclasses
 import json
 import math
 from pathlib import Path
+from typing import Any
 
+import optuna
 from omegaconf import OmegaConf
 
 import generate_semids
@@ -24,15 +24,9 @@ import train_quantizer
 import train_rqkmeans
 import train_seq2seq
 from search.config_io import write_resolved_config
-from search.spec import TrialSpec
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-# The search configs: each stage config is merged from parts of this folder (no key is set by two parts); a dataset
-# has search configs when it has a data part.
-SEARCH_CONFIGS = REPO_ROOT / "config" / "search"
-
-CHECKPOINT_METRIC = "seq2seq.checkpoint_metric"  # the objective; set by the search config only
+# each stage config is merged from disjoint parts of this folder
+SEARCH_CONFIGS = Path(__file__).resolve().parent.parent / "config" / "search"
 DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "general.meta_json",
                "general.run_name", "general.recommender_model_dir", "general.wandb_dir",
                "general.wandb_project", "general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
@@ -40,20 +34,59 @@ DRIVER_KEYS = ("general.seed", "general.model_path", "general.output_path", "gen
 
 
 @dataclasses.dataclass(frozen=True)
-class QuantizerResult:
-    semids: Path
-    quantizer_meta: dict
-    generate_meta: dict | None  # None for RQ-KMeans, which writes its SIDs while fitting
+class TrialSpec:
+    """
+    phase: A, B, confirm or final (used as a W&B tag). seed: of every stage. semids_from: the trial folder whose SIDs
+    the recommender trains on; the quantizer stage is then skipped and quantizer_overrides go unused; None fits a new
+    quantizer. run_test: save the best checkpoint and test it (final runs).
+    """
+    dataset: str
+    quantizer: str
+    phase: str
+    quantizer_overrides: dict[str, Any]
+    recommender_overrides: dict[str, Any]
+    seed: int
+    semids_from: str | None
+    run_test: bool
 
 
-@dataclasses.dataclass(frozen=True)
-class RecommenderResult:
-    best_checkpoint: Path | None  # None when the run was not tested: no checkpoint is saved
-    recommender_meta: dict
+def run_trial(spec: TrialSpec, folder: str | Path, trial: optuna.Trial | optuna.trial.FixedTrial) -> float:
+    """
+    Run the stages of `spec` in a new `folder` and return the trainer's best value of the config's checkpoint metric;
+    a collision overflow prunes the trial and marks it infeasible.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=False)  # never overwrite an earlier run
+    try:
+        return _run_stages(spec, folder, trial)
+    except generate_semids.CollisionOverflowError as error:
+        trial.set_user_attr("infeasible", True)
+        raise optuna.TrialPruned(str(error)) from error
+
+
+def _run_stages(spec: TrialSpec, folder: Path, trial) -> float:
+    if spec.semids_from is None:
+        quantizer(spec, folder)
+    config = recommender_config(spec, folder)
+    name, k = train_seq2seq.get_checkpoint_metric(OmegaConf.load(config))
+    metric = f"{name}@{k}"
+    best = []  # the trainer's best checkpoint value after each validation
+
+    def on_validation(record: dict) -> bool:
+        trial.report(record[metric], record["global_step"])
+        best.append(record[f"best_{metric}"])
+        return False  # never stops the run
+
+    best_checkpoint = recommender(spec, folder, config, on_validation)
+    if not best:
+        raise ValueError("no validation records")
+    if spec.run_test:
+        test(spec, folder, best_checkpoint)
+    return best[-1]
 
 
 def config_parts(dataset: str, quantizer: str) -> tuple[list[Path], list[Path]]:
-    """The config parts of the (quantizer, recommender) stage of a dataset and quantizer."""
+    """The config parts of the quantizer stage and of the recommender stage."""
     if not (SEARCH_CONFIGS / "data" / f"{dataset}.yaml").is_file() \
             or not (SEARCH_CONFIGS / "quantizer" / f"{quantizer}.yaml").is_file():
         raise ValueError(f"no search configs for dataset {dataset!r} and quantizer {quantizer!r}")
@@ -63,23 +96,18 @@ def config_parts(dataset: str, quantizer: str) -> tuple[list[Path], list[Path]]:
             [*shared, recommender / "tiger.yaml", recommender / f"{dataset}.yaml"])
 
 
-def quantizer(spec: TrialSpec, folder: str | Path) -> QuantizerResult:
+def quantizer(spec: TrialSpec, folder: str | Path) -> None:
     """
-    Fit the quantizer of `spec` and write the SIDs to <folder>/semids.pt.
-
-    Neural quantizers train, then generate the SIDs from the same config; RQ-KMeans writes its SIDs itself.
+    Fit the quantizer and write the SIDs to <folder>/semids.pt: RQ-KMeans writes them while fitting, a neural quantizer
+    generates them after training.
     """
-    if spec.semids_from is not None:
-        raise ValueError(f"the quantizer stage does not run when semids_from is set ({spec.semids_from})")
-    _reject_driver_keys("quantizer_overrides", spec.quantizer_overrides)
     folder = Path(folder)
     parts, _ = config_parts(spec.dataset, spec.quantizer)
     semids = folder / "semids.pt"
-    quantizer_meta = folder / "meta" / "quantizer.json"
     driver = {
-        "general.seed": spec.quantizer_seed,
+        "general.seed": spec.seed,
         "general.model_path": str(folder / "checkpoints" / "quantizer.pt"),
-        "general.meta_json": str(quantizer_meta),
+        "general.meta_json": str(folder / "meta" / "quantizer.json"),
         "general.wandb_dir": str(folder / "wandb"),
         **_wandb_keys(spec, folder, "quantizer"),
     }
@@ -89,37 +117,33 @@ def quantizer(spec: TrialSpec, folder: str | Path) -> QuantizerResult:
         driver["general.save_model"] = True  # train_rqkmeans requires the key; neural quantizers always save
         config = _write(parts, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
         train_rqkmeans.run_training(str(config))
-        return QuantizerResult(semids, _read_meta(quantizer_meta), None)
+        return
 
     config = _write(parts, spec.quantizer_overrides, driver, folder / "configs" / "quantizer.yaml")
     train_quantizer.run_training(str(config))
-    quantizer_meta_data = _read_meta(quantizer_meta)
-
     # the SIDs come from the config the quantizer was trained with; only the meta file differs
     generate_meta = folder / "meta" / "generate.json"
     generate_config = _write(parts, spec.quantizer_overrides, {**driver, "general.meta_json": str(generate_meta)},
                              folder / "configs" / "generate.yaml")
     generate_semids.run_generation(str(generate_config), model_path=driver["general.model_path"],
                                    output_path=str(semids))
-    return QuantizerResult(semids, quantizer_meta_data, _read_meta(generate_meta))
 
 
 def _sid_source(spec: TrialSpec, folder: str | Path) -> Path:
-    """The folder whose quantizer made the SIDs: the source trial's when semids_from is set, else this trial's own."""
+    """The folder whose quantizer made the SIDs: semids_from if set, else this trial's folder."""
     return Path(spec.semids_from) if spec.semids_from is not None else Path(folder)
 
 
-def semids_path(spec: TrialSpec, folder: str | Path) -> Path:
+def _semids_path(spec: TrialSpec, folder: str | Path) -> Path:
     """The SIDs the recommender trains on."""
     return _sid_source(spec, folder) / "semids.pt"
 
 
 def _sid_shape(spec: TrialSpec, folder: str | Path) -> dict:
     """
-    The vocabulary and levels the recommender must embed: codes per level and levels of the SID source's quantizer.
-
-    Codes per level are the product of model.level_list for FSQ-type quantizers, else model.codebook_size (as
-    generate-ids sets its collision limit). train_seq2seq would default both silently, so a missing config is an error.
+    The vocabulary (codes per level) and levels of the SID source's quantizer, which the recommender embeds. Codes per
+    level are the product of level_list for FSQ-type quantizers, else codebook_size, as generate_semids sets its
+    collision limit. A missing quantizer config is an error, since train_seq2seq would silently use its defaults.
     """
     path = _sid_source(spec, folder) / "configs" / "quantizer.yaml"
     if not path.is_file():
@@ -133,15 +157,13 @@ def _sid_shape(spec: TrialSpec, folder: str | Path) -> dict:
 
 
 def recommender_config(spec: TrialSpec, folder: str | Path) -> Path:
-    """Write the resolved recommender config of `spec` to <folder>/configs/recommender.yaml and return its path."""
-    _reject_driver_keys("recommender_overrides", spec.recommender_overrides)
-    _reject_checkpoint_metric(spec.recommender_overrides)
+    """Write the resolved recommender config to <folder>/configs/recommender.yaml and return its path."""
     folder = Path(folder)
     _, parts = config_parts(spec.dataset, spec.quantizer)
     driver = {
         **_sid_shape(spec, folder),
         "general.save_model": spec.run_test,  # the search selects on validation; only tested runs need the checkpoint
-        "general.seed": spec.recommender_seed,
+        "general.seed": spec.seed,
         "general.meta_json": str(_recommender_meta(folder)),
         "general.run_name": "recommender",
         "general.recommender_model_dir": str(folder / "checkpoints"),
@@ -151,26 +173,25 @@ def recommender_config(spec: TrialSpec, folder: str | Path) -> Path:
     return _write(parts, spec.recommender_overrides, driver, folder / "configs" / "recommender.yaml")
 
 
-def recommender(spec: TrialSpec, folder: str | Path, config: str | Path, on_validation) -> RecommenderResult:
+def recommender(spec: TrialSpec, folder: str | Path, config: str | Path, on_validation) -> Path | None:
     """
-    Train the recommender with `config` (from recommender_config) on the SIDs of `spec`; `on_validation` is passed
-    through to train_seq2seq.run_training. The best checkpoint is <folder>/checkpoints/recommender_best.pt, as named in
-    the recommender meta; it is None when the run is not tested (spec.run_test False), since nothing was saved.
+    Train the recommender with `config` on the SIDs of `spec`; return the best checkpoint of a tested run, None for an
+    untested one (it saves no checkpoint).
     """
-    train_seq2seq.run_training(str(config), str(semids_path(spec, folder)), on_validation=on_validation)
-    meta = _read_meta(_recommender_meta(Path(folder)))
-    return RecommenderResult(Path(meta["best_model_path"]) if spec.run_test else None, meta)
+    train_seq2seq.run_training(str(config), str(_semids_path(spec, folder)), on_validation=on_validation)
+    if not spec.run_test:
+        return None
+    with open(_recommender_meta(Path(folder))) as f:
+        return Path(json.load(f)["best_model_path"])
 
 
-def test(spec: TrialSpec, folder: str | Path, best_checkpoint: str | Path) -> dict:
-    """Evaluate `best_checkpoint` on the test split with the recommender config of this trial; returns the test meta."""
+def test(spec: TrialSpec, folder: str | Path, best_checkpoint: str | Path) -> None:
+    """Evaluate `best_checkpoint` on the test split with its trained config; only the meta file differs (test.json)."""
     folder = Path(folder)
     test_meta = folder / "meta" / "test.json"
-    # the trained config itself, so the model is tested exactly as it was trained; only the meta file differs
     config = write_resolved_config([folder / "configs" / "recommender.yaml"], {"general.meta_json": str(test_meta)},
                                    folder / "configs" / "test.yaml")
-    test_seq2seq.run_testing(str(config), str(semids_path(spec, folder)), model_path=str(best_checkpoint))
-    return _read_meta(test_meta)
+    test_seq2seq.run_testing(str(config), str(_semids_path(spec, folder)), model_path=str(best_checkpoint))
 
 
 def _write(parts: list[Path], overrides: dict, driver: dict, dest: Path) -> Path:
@@ -188,26 +209,3 @@ def _wandb_keys(spec: TrialSpec, folder: Path, stage: str) -> dict:
 
 def _recommender_meta(folder: Path) -> Path:
     return folder / "meta" / "recommender.json"
-
-
-def _reject_driver_keys(name: str, overrides: dict) -> None:
-    driver_keys = sorted(key for key in overrides if key in DRIVER_KEYS)
-    if driver_keys:
-        raise ValueError(f"{name} must not set driver keys: {driver_keys}")
-
-
-def _reject_checkpoint_metric(overrides: dict) -> None:
-    # the objective is validation NDCG@10 as the search config sets it; another metric would select checkpoints
-    # and report values on another scale than every other trial of the study
-    # the key itself, a key below it, or a section above it that holds it
-    keys = sorted(key for key in overrides if key == CHECKPOINT_METRIC or key.startswith(f"{CHECKPOINT_METRIC}.")
-                  or CHECKPOINT_METRIC.startswith(f"{key}."))
-    if keys:
-        raise ValueError(f"recommender_overrides must not set the checkpoint metric: {keys}")
-
-
-def _read_meta(path: Path) -> dict:
-    if not path.exists():
-        raise RuntimeError(f"the stage finished without writing its meta file {path}")
-    with open(path) as f:
-        return json.load(f)

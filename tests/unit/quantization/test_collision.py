@@ -81,7 +81,7 @@ class TestResolveCollisions:
             resolve_collisions(sids, max_collisions=n)
 
     def test_overflow_raises_the_type_the_search_driver_counts_as_infeasible(self):
-        """The search driver classifies a trial by this type, so a deterministic overflow is not retried."""
+        """run_trial prunes a trial with this error and marks it infeasible, so it counts toward the budget."""
         sids = torch.full((10, 3), 99, dtype=torch.long)
         with pytest.raises(CollisionOverflowError) as error:
             resolve_collisions(sids, max_collisions=5)

@@ -1,27 +1,27 @@
 """
-Tests for search/stages.py: each stage gets its merged config parts plus the spec's overrides plus the driver's keys
-(seed, paths, W&B names) of that stage, the recommender and the test read the right SIDs, the stage
-functions are called with those configs, the recommender gets the vocabulary, levels and saving rule the driver
-derives from the run, and a stage that leaves no meta file is an error. The stage functions are
-mocked; each mock writes the meta file the real function writes to general.meta_json.
+Tests for search/stages.py: each stage config is its parts plus the spec's overrides plus the driver keys, the stages
+read the right SIDs; run_trial reports each validation value to the trial and returns the best one. The stage
+functions are mocked (the recommender's mock writes its meta file, as the real one does); search trials are trials
+of an in-memory study, reruns FixedTrials.
 """
 import dataclasses
 import json
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
+import optuna
 import pytest
 from omegaconf import OmegaConf
 
+from generate_semids import CollisionOverflowError
 from search import stages
 from search.config_io import write_resolved_config
-from tests.unit.search.builders import make_spec
 
 # Quantizer base used for every quantizer in these tests (patched in as its only config part):
 # | key                | base  | after quantizer() with SPEC                                         |
 # |--------------------|-------|---------------------------------------------------------------------|
 # | model.beta         | 6.0   | 0.25 (spec override)                                                |
-# | general.seed       | 10    | 42 (quantizer_seed; recommender_seed is 7, so a swap shows)         |
+# | general.seed       | 10    | 7 (SPEC.seed; not 42, so a stage that fixes the search seed fails)  |
 # | general.use_wandb  | False | False (not a driver key, kept)                                      |
 # | general.model_path | -     | <f>/checkpoints/quantizer.pt (inside the trial folder)              |
 # | general.meta_json  | -     | <f>/meta/quantizer.json (generate: meta/generate.json)              |
@@ -36,16 +36,13 @@ general:
   use_wandb: false
 """
 
-SPEC = make_spec(
-    dataset="toys", quantizer="rqvae", phase="A", quantizer_seed=42, run_test=False,
-    quantizer_overrides={"model.beta": 0.25}, recommender_overrides={"seq2seq.dropout": 0.2}, recommender_seed=7,
-    source={"study": "toys/A-rqvae", "trial_number": 7, "retry_of": None},
-)
+SPEC = stages.TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"model.beta": 0.25},
+                        recommender_overrides={"seq2seq.dropout": 0.2}, seed=7, semids_from=None, run_test=False)
 # Recommender base (patched in as its only config part):
 # | key                           | base  | after recommender_config() with SPEC                              |
 # |-------------------------------|-------|-------------------------------------------------------------------|
 # | seq2seq.dropout               | 0.1   | 0.2 (spec override)                                               |
-# | general.seed                  | 10    | 7 (recommender_seed)                                              |
+# | general.seed                  | 10    | 7 (SPEC.seed; not 42, as for the quantizer)                       |
 # | general.compile               | True  | True (a config key, not set by the driver)                        |
 # | general.use_wandb             | False | False (not a driver key, kept)                                    |
 # | general.run_name              | -     | "recommender" (so the checkpoint is checkpoints/recommender_best.pt) |
@@ -65,21 +62,9 @@ general:
   use_wandb: false
 """
 SPEC_TESTED = dataclasses.replace(SPEC, run_test=True)
-SOURCE_TRIAL = "/search/toys/A-rqvae/trial_0003"  # a name only: the quantizer stage never reads the folder
+SOURCE_TRIAL = "/search/toys/A-rqvae/trial_0003"  # a name only: the mocked stages never read the folder
 # model block of the SID source's configs/quantizer.yaml unless a test sets another (RQ-VAE style)
 SOURCE_MODEL = {"codebook_size": 256, "codebook_layers": 3}
-TEST_META = {"metrics": {"ndcg@10": 0.02}}
-
-QUANTIZER_META = {"model_path": "quantizer.pt", "wandb_run_id": None, "wandb_run_url": None}
-GENERATE_META = {"collision_rate": 0.01}
-
-def _writes_meta(meta):
-    """Side effect of a mocked stage function: write `meta` to the config's general.meta_json, as the real one does."""
-    def side_effect(config_path, *args, **kwargs):
-        path = Path(OmegaConf.load(config_path).general.meta_json)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(meta))
-    return side_effect
 
 
 def _load(path):
@@ -99,16 +84,16 @@ def quantizer_mocks(tmp_path, monkeypatch):
     base = tmp_path / "quantizer_base.yaml"
     base.write_text(QUANTIZER_BASE_YAML)
     monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([base], [Path("unused.yaml")]))
-    with patch.object(stages.train_quantizer, "run_training", side_effect=_writes_meta(QUANTIZER_META)) as quantizer, \
-            patch.object(stages.train_rqkmeans, "run_training", side_effect=_writes_meta(QUANTIZER_META)) as rqkmeans, \
-            patch.object(stages.generate_semids, "run_generation", side_effect=_writes_meta(GENERATE_META)) as generate:
+    with patch.object(stages.train_quantizer, "run_training") as quantizer, \
+            patch.object(stages.train_rqkmeans, "run_training") as rqkmeans, \
+            patch.object(stages.generate_semids, "run_generation") as generate:
         yield tmp_path / "A-rqvae" / "trial_0007", {"train": quantizer, "rqkmeans": rqkmeans, "generate": generate}
 
 
 def _expected_quantizer_config(folder, meta_name):
     return {
         "model": {"beta": 0.25},
-        "general": {"seed": 42, "use_wandb": False, "model_path": f"{folder}/checkpoints/quantizer.pt",
+        "general": {"seed": 7, "use_wandb": False, "model_path": f"{folder}/checkpoints/quantizer.pt",
                     "meta_json": f"{folder}/meta/{meta_name}", "wandb_dir": f"{folder}/wandb",
                     "wandb_project": "sid-search-toys-quantizer", "wandb_group": "A-rqvae",
                     "wandb_run_name": "A-rqvae-trial_0007", "wandb_tags": ["A", "rqvae"]},
@@ -215,7 +200,7 @@ QUANTIZER_PROJECT = {"toys": "mt-amazon-quantizer", "music4all_onion": "mt-onion
 
 def _old_config(path, overrides):
     """An old config with `overrides` set and the driver keys left out, as a dict."""
-    config = OmegaConf.load(stages.REPO_ROOT / "config" / path)
+    config = OmegaConf.load(stages.SEARCH_CONFIGS.parent / path)
     for key, value in overrides.items():
         OmegaConf.update(config, key, value, force_add=True)
     for key in stages.DRIVER_KEYS:
@@ -260,10 +245,11 @@ def test_generate_uses_the_training_config_with_its_own_meta_file(quantizer_mock
     assert _load(folder / "configs" / "generate.yaml") == _expected_quantizer_config(folder, "generate.json")
 
 
-def test_neural_quantizer_returns_the_semids_path_and_both_metas(quantizer_mocks):
+def test_a_driver_key_in_the_overrides_is_overwritten_by_the_driver(quantizer_mocks):
+    # the resolved config must state the seed that ran: the spec's 7, not the override's 1
     folder, _ = quantizer_mocks
-    result = stages.quantizer(SPEC, folder)
-    assert result == stages.QuantizerResult(folder / "semids.pt", QUANTIZER_META, GENERATE_META)
+    stages.quantizer(dataclasses.replace(SPEC, quantizer_overrides={"model.beta": 0.25, "general.seed": 1}), folder)
+    assert _load(folder / "configs" / "quantizer.yaml") == _expected_quantizer_config(folder, "quantizer.json")
 
 
 def test_rqkmeans_writes_its_semids_while_fitting_and_skips_generate(quantizer_mocks):
@@ -276,42 +262,6 @@ def test_rqkmeans_writes_its_semids_while_fitting_and_skips_generate(quantizer_m
     assert mocks["rqkmeans"].call_args_list == [call(str(folder / "configs" / "quantizer.yaml"))]
     assert _load(folder / "configs" / "quantizer.yaml") == expected
     assert mocks["generate"].call_count == 0
-
-
-def test_rqkmeans_quantizer_has_no_generate_meta(quantizer_mocks):
-    # None in trial.json marks a stage that never ran, unlike an empty meta
-    folder, _ = quantizer_mocks
-    result = stages.quantizer(dataclasses.replace(SPEC, quantizer="rqkmeans"), folder)
-    assert result == stages.QuantizerResult(folder / "semids.pt", QUANTIZER_META, None)
-
-
-def test_quantizer_with_semids_from_is_rejected(quantizer_mocks):
-    # Phase B and recommender-only reruns reuse a trial's SIDs and must never fit new ones
-    folder, mocks = quantizer_mocks
-    spec = dataclasses.replace(SPEC, quantizer_overrides={}, semids_from=SOURCE_TRIAL)
-    with pytest.raises(ValueError) as excinfo:
-        stages.quantizer(spec, folder)
-    assert str(excinfo.value) == f"the quantizer stage does not run when semids_from is set ({SOURCE_TRIAL})"
-    assert [m.call_count for m in mocks.values()] == [0, 0, 0]
-
-
-def test_quantizer_override_of_a_driver_key_is_rejected(quantizer_mocks):
-    # the driver would overwrite it, so trial.json would state a seed that never ran
-    folder, mocks = quantizer_mocks
-    with pytest.raises(ValueError) as excinfo:
-        stages.quantizer(dataclasses.replace(SPEC, quantizer_overrides={"general.seed": 1}), folder)
-    assert str(excinfo.value) == "quantizer_overrides must not set driver keys: ['general.seed']"
-    assert [m.call_count for m in mocks.values()] == [0, 0, 0]
-
-
-@pytest.mark.parametrize("silent, meta_name", [("train", "quantizer.json"), ("generate", "generate.json")])
-def test_a_quantizer_stage_call_that_writes_no_meta_is_an_error(quantizer_mocks, silent, meta_name):
-    # a stage without its meta must not count as done
-    folder, mocks = quantizer_mocks
-    mocks[silent].side_effect = None
-    with pytest.raises(RuntimeError) as excinfo:
-        stages.quantizer(SPEC, folder)
-    assert str(excinfo.value) == f"the stage finished without writing its meta file {folder / 'meta' / meta_name}"
 
 
 # ---- recommender stage and test ------------------------------------------------------------------------------
@@ -342,7 +292,7 @@ def recommender_mocks(tmp_path, monkeypatch):
     folder = tmp_path / "A-rqvae" / "trial_0007"
     _write_quantizer_config(folder)  # the quantizer stage ran before: its config names the SIDs' shape
     with patch.object(stages.train_seq2seq, "run_training", side_effect=_writes_recommender_meta) as train, \
-            patch.object(stages.test_seq2seq, "run_testing", side_effect=_writes_meta(TEST_META)) as test:
+            patch.object(stages.test_seq2seq, "run_testing") as test:
         yield folder, {"train": train, "test": test}
 
 
@@ -396,17 +346,12 @@ def test_recommender_saves_its_checkpoint_only_when_the_run_is_tested(recommende
 def test_untested_recommender_returns_no_checkpoint(recommender_mocks):
     # the meta still names best_model_path, but no file was written there
     folder, _ = recommender_mocks
-    result = _recommender(SPEC, folder)
-    assert result == stages.RecommenderResult(None, {"recommender_run_name": "recommender",
-                                                     "best_model_path": f"{folder}/checkpoints/recommender_best.pt"})
+    assert _recommender(SPEC, folder) is None
 
 
 def test_tested_recommender_returns_the_best_checkpoint_named_in_the_recommender_meta(recommender_mocks):
     folder, _ = recommender_mocks
-    result = _recommender(SPEC_TESTED, folder)
-    best = f"{folder}/checkpoints/recommender_best.pt"
-    assert result == stages.RecommenderResult(Path(best), {"recommender_run_name": "recommender",
-                                                           "best_model_path": best})
+    assert _recommender(SPEC_TESTED, folder) == folder / "checkpoints" / "recommender_best.pt"
 
 
 # codes per level = product of level_list if present, else codebook_size:
@@ -437,7 +382,7 @@ def test_recommender_levels_are_the_levels_of_the_sid_sources_quantizer(recommen
 
 def test_recommender_shape_comes_from_the_semids_from_trial_not_from_its_own_folder(recommender_mocks, tmp_path):
     # Phase B and Stage-2 reruns train on another trial's SIDs; their own folder holds no quantizer config
-    folder = tmp_path / "rerun" / "seed_7"
+    folder = tmp_path / "B-fsq" / "trial_0001_seed7"
     source = tmp_path / "A-fsq" / "trial_0003"
     # 2^8 = 256 codes per level and 3 levels, both read from the source trial
     _write_quantizer_config(source, {"level_list": [2, 2, 2, 2, 2, 2, 2, 2], "codebook_layers": 3})
@@ -457,23 +402,14 @@ def test_recommender_without_a_sid_source_config_is_an_error_and_writes_nothing(
     assert not (folder / "configs" / "recommender.yaml").exists()
 
 
-def test_recommender_override_of_a_driver_key_is_rejected(recommender_mocks):
-    # the driver would overwrite it, so trial.json would state a seed that never ran
-    folder, mocks = recommender_mocks
-    spec = dataclasses.replace(SPEC, recommender_overrides={"general.seed": 1})
-    with pytest.raises(ValueError) as excinfo:
-        _recommender(spec, folder)
-    assert str(excinfo.value) == "recommender_overrides must not set driver keys: ['general.seed']"
-    assert [m.call_count for m in mocks.values()] == [0, 0]
-
-
-def test_a_rerun_is_grouped_by_its_source_trial(recommender_mocks, source_trial):
-    # the seeds of one candidate stand together in W&B; the phase tag tells confirmation from final runs
+def test_a_rerun_is_grouped_by_its_study(recommender_mocks, source_trial):
+    # a Phase B confirmation lies next to its trial, so the candidate's seeds share the study's group and its trial
+    # number; the phase tag tells confirmation from search runs
     folder, _ = recommender_mocks
-    rerun = folder.parent.parent / "rerun" / "A-rqvae-t0007" / "seed_7"
+    rerun = folder.parent.parent / "B-rqvae" / "trial_0001_seed7"
 
     expected = _expected_recommender_config(rerun, "recommender.json")
-    expected["general"].update(wandb_group="A-rqvae-t0007", wandb_run_name="A-rqvae-t0007-seed_7",
+    expected["general"].update(wandb_group="B-rqvae", wandb_run_name="B-rqvae-trial_0001_seed7",
                                wandb_tags=["confirm", "rqvae"])
 
     spec = dataclasses.replace(SPEC, phase="confirm", quantizer_overrides={}, semids_from=source_trial)
@@ -481,38 +417,10 @@ def test_a_rerun_is_grouped_by_its_source_trial(recommender_mocks, source_trial)
     assert _load(stages.recommender_config(spec, rerun)) == expected
 
 
-@pytest.mark.parametrize("key", ["general.wandb_group", "general.wandb_run_name", "general.wandb_tags",
-                                 "general.wandb_project", "general.save_model", "seq2seq.codebook_size",
-                                 "seq2seq.codebook_layers"])
-def test_recommender_override_of_a_derived_key_is_rejected(recommender_mocks, key):
-    # the driver names the run and derives its shape and saving rule; trial.json must not state others than ran
-    folder, _ = recommender_mocks
-    with pytest.raises(ValueError) as excinfo:
-        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides={key: "x"}), folder)
-    assert str(excinfo.value) == f"recommender_overrides must not set driver keys: ['{key}']"
-
-
-@pytest.mark.parametrize("overrides, named", [
-    ({"seq2seq.checkpoint_metric.k": 5}, "['seq2seq.checkpoint_metric.k']"),
-    ({"seq2seq.checkpoint_metric": {"metric": "recall", "k": 10}}, "['seq2seq.checkpoint_metric']"),
-    # a section above the metric would be merged into the config and change it as well
-    ({"seq2seq": {"checkpoint_metric": {"metric": "recall", "k": 5}}}, "['seq2seq']"),
-])
-def test_recommender_override_of_the_checkpoint_metric_is_rejected(recommender_mocks, overrides, named):
-    # the objective is validation NDCG@10 from the search config; another metric would select checkpoints and
-    # report values on another scale than the study's other trials
-    folder, _ = recommender_mocks
-    with pytest.raises(ValueError) as excinfo:
-        stages.recommender_config(dataclasses.replace(SPEC, recommender_overrides=overrides), folder)
-    assert str(excinfo.value) == f"recommender_overrides must not set the checkpoint metric: {named}"
-    assert not (folder / "configs" / "recommender.yaml").exists()
-
-
 def test_test_evaluates_the_best_checkpoint_with_the_trained_config(recommender_mocks):
     # the model is tested exactly as it was trained; only the meta file differs
     folder, mocks = recommender_mocks
-    result = _recommender(SPEC_TESTED, folder)
-    stages.test(SPEC_TESTED, folder, result.best_checkpoint)
+    stages.test(SPEC_TESTED, folder, _recommender(SPEC_TESTED, folder))
     assert mocks["test"].call_args_list == [call(str(folder / "configs" / "test.yaml"), str(folder / "semids.pt"),
                                                  model_path=f"{folder}/checkpoints/recommender_best.pt")]
     assert _load(folder / "configs" / "test.yaml") == _expected_recommender_config(folder, "test.json", save_model=True)
@@ -522,32 +430,230 @@ def test_test_with_semids_from_reads_the_source_trials_semids(recommender_mocks,
     # a recommender-only rerun is tested on the SIDs it was trained on
     folder, mocks = recommender_mocks
     spec = dataclasses.replace(SPEC_TESTED, quantizer_overrides={}, semids_from=source_trial)
-    result = _recommender(spec, folder)
-    stages.test(spec, folder, result.best_checkpoint)
+    stages.test(spec, folder, _recommender(spec, folder))
     assert mocks["test"].call_args_list == [call(str(folder / "configs" / "test.yaml"), f"{source_trial}/semids.pt",
                                                  model_path=f"{folder}/checkpoints/recommender_best.pt")]
 
 
-def test_test_returns_the_test_meta(recommender_mocks):
-    folder, _ = recommender_mocks
-    result = _recommender(SPEC_TESTED, folder)
-    assert stages.test(SPEC_TESTED, folder, result.best_checkpoint) == TEST_META
+# ---- run_trial (the stage functions mocked except recommender_config) ------------------------------------------
+
+RUN_SPEC = stages.TrialSpec(dataset="toys", quantizer="rqvae", phase="A", quantizer_overrides={"model.beta": 0.25},
+                            recommender_overrides={}, seed=42, semids_from=None, run_test=False)
+RUN_SPEC_B = dataclasses.replace(RUN_SPEC, phase="B", quantizer_overrides={}, semids_from=SOURCE_TRIAL)
+OVERFLOW = "Collision overflow! Max depth 2 exceeds limit 2."
+
+# resolved for real by recommender_config, so run_trial reads the checkpoint metric as in a run
+RUN_BASE_YAML = """\
+seq2seq:
+  checkpoint_metric:
+    metric: ndcg
+    k: 10
+general:
+  seed: 0
+"""
 
 
-def test_recommender_function_that_writes_no_meta_is_an_error(recommender_mocks):
-    # a stage without its meta must not count as done
-    folder, mocks = recommender_mocks
-    mocks["train"].side_effect = None
-    with pytest.raises(RuntimeError) as excinfo:
-        _recommender(SPEC, folder)
-    meta = folder / 'meta' / 'recommender.json'
-    assert str(excinfo.value) == f"the stage finished without writing its meta file {meta}"
+def _record(step, ndcg, best_ndcg):
+    # as the trainer sends it: the checkpoint metric ndcg@10 with its best so far
+    return {"epoch": step // 68, "global_step": step, "recall@10": 0.0, "ndcg@10": ndcg, "best_ndcg@10": best_ndcg}
 
 
-def test_test_function_that_writes_no_meta_is_an_error(recommender_mocks):
-    folder, mocks = recommender_mocks
-    result = _recommender(SPEC_TESTED, folder)
-    mocks["test"].side_effect = None
-    with pytest.raises(RuntimeError) as excinfo:
-        stages.test(SPEC_TESTED, folder, result.best_checkpoint)
-    assert str(excinfo.value) == f"the stage finished without writing its meta file {folder / 'meta' / 'test.json'}"
+# The peak is neither first nor last:
+# | step | ndcg@10 | best_ndcg@10 |
+# |------|---------|--------------|
+# | 68   | 0.30    | 0.30         |
+# | 136  | 0.45    | 0.45         |
+# | 204  | 0.40    | 0.45         |
+CURVE = [_record(68, 0.30, 0.30), _record(136, 0.45, 0.45), _record(204, 0.40, 0.45)]
+
+
+def _recommender_sending(records):
+    def recommender(spec, folder, config, on_validation):
+        for record in records:
+            on_validation(record)
+        return Path(folder) / "checkpoints" / "recommender_best.pt"
+    return recommender
+
+
+@pytest.fixture
+def base(tmp_path):
+    path = tmp_path / "recommender_base.yaml"
+    path.write_text(RUN_BASE_YAML)
+    return path
+
+
+@pytest.fixture
+def mocks(base, monkeypatch):
+    """Mocks the stages except recommender_config; the recommender sends CURVE."""
+    monkeypatch.setattr(stages, "config_parts", lambda dataset, quantizer: ([Path("unused.yaml")], [base]))
+    # the quantizer stage is mocked, so no quantizer config exists to read the SID shape from
+    monkeypatch.setattr(stages, "_sid_shape", lambda spec, folder: {"seq2seq.codebook_size": 256,
+                                                                     "seq2seq.codebook_layers": 3})
+    found = {"quantizer": Mock(), "recommender": Mock(side_effect=_recommender_sending(CURVE)), "test": Mock()}
+    for name, mock in found.items():
+        monkeypatch.setattr(stages, name, mock)
+    return found
+
+
+@pytest.fixture
+def folder(tmp_path):
+    return tmp_path / "A-rqvae" / "trial_0007"
+
+
+@pytest.fixture
+def study():
+    return optuna.create_study(direction="maximize")
+
+
+def test_a_complete_run_is_worth_the_best_validation_value(mocks, folder, study):
+    # not the last value 0.40
+    assert stages.run_trial(RUN_SPEC, folder, study.ask()) == 0.45
+
+
+def test_the_trial_gets_the_current_value_at_each_step(mocks, folder, study):
+    stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    assert study.trials[0].intermediate_values == {68: 0.30, 136: 0.45, 204: 0.40}
+
+
+def test_the_value_and_curve_use_the_checkpoint_metric_of_the_config(mocks, base, folder, study):
+    # selected on recall@10 by the config; ndcg@10 peaks elsewhere, so reading it would give 0.35:
+    # | step | recall@10 | ndcg@10 | best_recall@10 |
+    # |------|-----------|---------|----------------|
+    # | 68   | 0.6       | 0.30    | 0.6            |
+    # | 136  | 0.5       | 0.35    | 0.6            |
+    base.write_text(RUN_BASE_YAML.replace("metric: ndcg", "metric: recall"))
+    mocks["recommender"].side_effect = _recommender_sending([
+        {"epoch": 1, "global_step": 68, "recall@10": 0.6, "ndcg@10": 0.30, "best_recall@10": 0.6},
+        {"epoch": 2, "global_step": 136, "recall@10": 0.5, "ndcg@10": 0.35, "best_recall@10": 0.6}])
+
+    assert stages.run_trial(RUN_SPEC, folder, study.ask()) == 0.6
+    assert study.trials[0].intermediate_values == {68: 0.6, 136: 0.5}
+
+
+def test_the_value_is_the_trainers_best_checkpoint_value(mocks, folder, study):
+    # a resumed run: the best checkpoint is from before the resume, above every value of this run
+    # | step | ndcg@10 | best_ndcg@10 |
+    # |------|---------|--------------|
+    # | 68   | 0.20    | 0.50         |
+    # | 136  | 0.30    | 0.50         |
+    mocks["recommender"].side_effect = _recommender_sending([_record(68, 0.20, 0.50), _record(136, 0.30, 0.50)])
+
+    assert stages.run_trial(RUN_SPEC, folder, study.ask()) == 0.50
+
+
+def test_the_run_is_never_stopped_even_under_a_pruner(mocks, folder):
+    pruner = Mock(spec=optuna.pruners.BasePruner)
+    pruner.prune.return_value = True  # would stop every run if asked
+    study = optuna.create_study(direction="maximize", pruner=pruner)
+    answers = []
+
+    def recommender(spec, folder, config, on_validation):
+        answers.extend(on_validation(record) for record in CURVE)
+        return Path(folder) / "checkpoints" / "recommender_best.pt"
+    mocks["recommender"].side_effect = recommender
+
+    stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    assert answers == [False, False, False]
+
+
+def test_a_fixed_trial_takes_the_same_path(mocks, folder):
+    # a rerun: no study, the report is a no-op
+    assert stages.run_trial(RUN_SPEC, folder, optuna.trial.FixedTrial({})) == 0.45
+
+
+def test_a_collision_overflow_prunes_the_trial_and_marks_it_infeasible(mocks, folder, study):
+    mocks["quantizer"].side_effect = CollisionOverflowError(OVERFLOW)
+
+    with pytest.raises(optuna.TrialPruned) as raised:
+        stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    # Optuna logs the message of a pruned trial, so depth and limit stay visible
+    assert str(raised.value) == OVERFLOW
+    assert study.trials[0].user_attrs == {"infeasible": True}
+    mocks["recommender"].assert_not_called()
+
+
+def test_the_infeasible_mark_comes_from_the_error_type_not_its_message(mocks, folder, study):
+    error = RuntimeError(OVERFLOW)
+    mocks["quantizer"].side_effect = error
+
+    with pytest.raises(RuntimeError) as raised:
+        stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    assert raised.value is error
+    assert study.trials[0].user_attrs == {}
+
+
+@pytest.mark.parametrize("stage", ["quantizer", "recommender"])
+def test_a_crash_propagates_unchanged(mocks, folder, study, stage):
+    error = RuntimeError("boom")
+    mocks[stage].side_effect = error
+
+    with pytest.raises(RuntimeError) as raised:
+        stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    # Optuna's catch sets FAIL, which does not count toward the budget
+    assert raised.value is error
+    assert study.trials[0].user_attrs == {}
+
+
+def test_a_run_without_validation_records_is_an_error(mocks, folder, study):
+    mocks["recommender"].side_effect = _recommender_sending([])
+
+    with pytest.raises(ValueError) as raised:
+        stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    # not infeasible: Optuna's catch sets FAIL
+    assert str(raised.value) == "no validation records"
+    assert study.trials[0].user_attrs == {}
+
+
+def test_a_run_without_a_value_is_not_tested(mocks, folder, study):
+    mocks["recommender"].side_effect = _recommender_sending([])
+
+    with pytest.raises(ValueError):
+        stages.run_trial(dataclasses.replace(RUN_SPEC, run_test=True), folder, study.ask())
+
+    mocks["test"].assert_not_called()
+
+
+def test_semids_from_skips_the_quantizer(mocks, folder, study):
+    stages.run_trial(RUN_SPEC_B, folder, study.ask())
+
+    mocks["quantizer"].assert_not_called()
+
+
+def test_run_test_tests_the_best_checkpoint_once(mocks, folder, study):
+    spec = dataclasses.replace(RUN_SPEC, run_test=True)
+    stages.run_trial(spec, folder, study.ask())
+
+    mocks["test"].assert_called_once_with(spec, folder, folder / "checkpoints" / "recommender_best.pt")
+
+
+def test_without_run_test_nothing_is_tested(mocks, folder, study):
+    stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    mocks["test"].assert_not_called()
+
+
+def test_a_used_folder_fails_before_any_stage(mocks, folder, study):
+    folder.mkdir(parents=True)
+    (folder / "semids.pt").write_text("an earlier trial's SIDs")
+
+    with pytest.raises(FileExistsError) as raised:
+        stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    assert raised.value.filename == str(folder)
+    assert (folder / "semids.pt").read_text() == "an earlier trial's SIDs"
+    mocks["quantizer"].assert_not_called()
+    mocks["recommender"].assert_not_called()
+
+
+def test_run_trial_leaves_only_what_the_stages_write(mocks, folder, study):
+    # the stages are mocked except recommender_config, which writes the resolved recommender config
+    stages.run_trial(RUN_SPEC, folder, study.ask())
+
+    assert sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file()) == \
+        ["configs/recommender.yaml"]

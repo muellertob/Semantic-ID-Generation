@@ -1,4 +1,4 @@
-"""Fixtures shared by the search tests; the run-file builders are plain functions in builders.py."""
+"""Fixtures shared by the search tests."""
 import optuna
 import pytest
 

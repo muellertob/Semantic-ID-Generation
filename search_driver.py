@@ -20,8 +20,7 @@ from optuna.study import MaxTrialsCallback
 from optuna.trial import FixedTrial, FrozenTrial, TrialState, create_trial
 from omegaconf import OmegaConf
 
-from search import runner, spaces, stages
-from search.spec import TrialSpec
+from search import spaces, stages
 
 REPO = Path(__file__).resolve().parent
 ROOT = REPO.parent / "search"
@@ -84,11 +83,10 @@ def work(root: str | Path, dataset: str, phase: str, quantizer: str) -> None:
         trial.set_user_attr("host", socket.gethostname())
         trial.set_user_attr("gpu", os.environ.get("CUDA_VISIBLE_DEVICES"))
         trial.set_user_attr("commit", commit)
-        spec = TrialSpec(dataset=dataset, quantizer=quantizer, phase=phase,
-                         quantizer_overrides=overrides.quantizer, recommender_overrides=overrides.recommender,
-                         quantizer_seed=SEED, recommender_seed=SEED, semids_from=semids_from, run_test=False,
-                         source={})
-        return runner.run_trial(spec, trial_folder(root, dataset, study.study_name, trial.number), trial)
+        spec = stages.TrialSpec(dataset=dataset, quantizer=quantizer, phase=phase,
+                                quantizer_overrides=overrides.quantizer, recommender_overrides=overrides.recommender,
+                                seed=SEED, semids_from=semids_from, run_test=False)
+        return stages.run_trial(spec, trial_folder(root, dataset, study.study_name, trial.number), trial)
 
     study.optimize(objective, n_trials=1 if grid else None, catch=(Exception,), gc_after_trial=True,
                    callbacks=[MaxTrialsCallback(TRIALS[phase], states=(TrialState.COMPLETE, TrialState.PRUNED)),
@@ -102,13 +100,13 @@ def confirm(root: str | Path, dataset: str, phase: str, quantizer: str, number: 
     fixed = FixedTrial(_complete_trial(study, number).params)
     overrides = spaces.space(phase, quantizer)(fixed)
     semids_from = _semids_from(root, dataset, phase, quantizer, study, seed)
-    # checked before the runner creates the folder, which would block the retry once the SIDs exist
+    # checked before run_trial creates the folder, which would block the retry once the SIDs exist
     if semids_from is not None and not Path(semids_from, "semids.pt").is_file():
         raise FileNotFoundError(f"no SIDs in {semids_from}: confirm the Phase A trial with seed {seed} first")
-    spec = TrialSpec(dataset=dataset, quantizer=quantizer, phase="confirm", quantizer_overrides=overrides.quantizer,
-                     recommender_overrides=overrides.recommender, quantizer_seed=seed, recommender_seed=seed,
-                     semids_from=semids_from, run_test=False, source={})
-    return runner.run_trial(spec, trial_folder(root, dataset, study.study_name, number, seed), fixed)
+    spec = stages.TrialSpec(dataset=dataset, quantizer=quantizer, phase="confirm",
+                            quantizer_overrides=overrides.quantizer, recommender_overrides=overrides.recommender,
+                            seed=seed, semids_from=semids_from, run_test=False)
+    return stages.run_trial(spec, trial_folder(root, dataset, study.study_name, number, seed), fixed)
 
 
 def final(root: str | Path, dataset: str, quantizer: str, number: int, seed: int) -> float:
@@ -123,13 +121,12 @@ def final(root: str | Path, dataset: str, quantizer: str, number: int, seed: int
     epochs = OmegaConf.merge(*[OmegaConf.load(part) for part in parts]).seq2seq.num_epochs
     recommender = {**spaces.space("B", quantizer)(b_fixed).recommender,
                    "seq2seq.num_epochs": FINAL_EPOCHS_FACTOR * epochs}
-    spec = TrialSpec(dataset=dataset, quantizer=quantizer, phase="final",
-                     quantizer_overrides=spaces.space("A", quantizer)(a_fixed).quantizer,
-                     recommender_overrides=recommender, quantizer_seed=seed, recommender_seed=seed, semids_from=None,
-                     run_test=True, source={})
+    spec = stages.TrialSpec(dataset=dataset, quantizer=quantizer, phase="final",
+                            quantizer_overrides=spaces.space("A", quantizer)(a_fixed).quantizer,
+                            recommender_overrides=recommender, seed=seed, semids_from=None, run_test=True)
     # every final seed in the name, the search seed too
     folder = Path(root) / dataset / f"final-{quantizer}" / f"trial_{number:04d}_seed{seed}"
-    return runner.run_trial(spec, folder, b_fixed)
+    return stages.run_trial(spec, folder, b_fixed)
 
 
 def _complete_trial(study: optuna.Study, number: int) -> FrozenTrial:

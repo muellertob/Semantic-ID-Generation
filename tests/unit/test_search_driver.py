@@ -1,6 +1,6 @@
 """
 Tests for search_driver.py on journals in tmp_path, with the repo's search configs; work, confirm and final run with
-the runner and git mocked.
+run_trial and git mocked.
 """
 import socket
 from unittest.mock import Mock
@@ -14,8 +14,8 @@ from optuna.trial import TrialState
 
 import search_driver
 from search import spaces
-from search.spec import TrialSpec
-from search_driver import confirm, final, init, storage, work
+from search.stages import TrialSpec
+from search_driver import confirm, final, init, work
 
 # the protocol's references (search_protocol.md), written out so a changed reference fails here
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
@@ -134,9 +134,9 @@ def test_a_study_whose_trials_could_not_run_is_refused_before_any_journal(tmp_pa
 
 @pytest.fixture
 def run_trial(monkeypatch):
-    """The runner, mocked; a test sets its outcomes (values or exceptions) as side_effect."""
+    """run_trial, mocked; a test sets its outcomes (values or exceptions) as side_effect."""
     mock = Mock(return_value=0.05)
-    monkeypatch.setattr(search_driver.runner, "run_trial", mock)
+    monkeypatch.setattr(search_driver.stages, "run_trial", mock)
     return mock
 
 
@@ -228,7 +228,7 @@ def test_a_phase_a_trial_fits_the_sampled_quantizer_with_the_search_seed(tmp_pat
     assert spec == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="A",
         quantizer_overrides={"train.learning_rate": 1e-2, "model.beta": 0.25, "model.latent_dimension": 32},
-        recommender_overrides={}, quantizer_seed=42, recommender_seed=42, semids_from=None, run_test=False, source={})
+        recommender_overrides={}, seed=42, semids_from=None, run_test=False)
     assert folder == tmp_path / "toys" / "A-rqvae" / "trial_0000"
 
 
@@ -247,8 +247,8 @@ def test_a_phase_b_trial_trains_on_the_sids_of_its_phase_a_trial(tmp_path, run_t
         dataset="toys", quantizer="rqvae", phase="B", quantizer_overrides={},
         recommender_overrides={"seq2seq.learning_rate": 5e-4, "seq2seq.dropout": 0.1, "seq2seq.weight_decay": 1e-6,
                                "seq2seq.d_model": 128, "seq2seq.d_ff": 1024, "seq2seq.num_heads": 6},
-        quantizer_seed=42, recommender_seed=42, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0007"),
-        run_test=False, source={})
+        seed=42, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0007"),
+        run_test=False)
     assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001"
 
 
@@ -263,13 +263,13 @@ def test_a_trial_records_its_host_gpu_and_commit(tmp_path, run_trial, git, clean
 
 
 def test_a_dirty_tree_runs_no_trial(tmp_path, run_trial, git, cleaned):
-    git["status"] = " M search/runner.py"
+    git["status"] = " M search/stages.py"
     init(tmp_path, "toys", "A", "rqvae")
 
     with pytest.raises(RuntimeError) as raised:
         _work(tmp_path)
 
-    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/runner.py"
+    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/stages.py"
 
     run_trial.assert_not_called()
     assert _states(optuna.load_study(study_name="A-rqvae", storage=_journal(tmp_path / "toys"))) == \
@@ -345,7 +345,7 @@ def test_a_phase_a_confirmation_reruns_the_whole_trial_with_its_seed(tmp_path, r
     assert spec == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="confirm",
         quantizer_overrides={"train.learning_rate": 5e-3, "model.beta": 1.0, "model.latent_dimension": 64},
-        recommender_overrides={}, quantizer_seed=7, recommender_seed=7, semids_from=None, run_test=False, source={})
+        recommender_overrides={}, seed=7, semids_from=None, run_test=False)
     assert folder == tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"
     assert fixed.params == A_TRIAL
 
@@ -368,8 +368,8 @@ def test_a_phase_b_confirmation_trains_on_the_sids_of_its_phase_a_trial_with_the
         dataset="toys", quantizer="rqvae", phase="confirm", quantizer_overrides={},
         recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12},
-        quantizer_seed=7, recommender_seed=7, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"),
-        run_test=False, source={})
+        seed=7, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"),
+        run_test=False)
     assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001_seed7"
 
 
@@ -389,7 +389,7 @@ def test_a_final_run_fits_the_phase_a_trial_anew_and_trains_the_phase_b_trial_tw
         recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12,
                                "seq2seq.num_epochs": 2942},
-        quantizer_seed=seed, recommender_seed=seed, semids_from=None, run_test=True, source={})
+        seed=seed, semids_from=None, run_test=True)
     assert folder == tmp_path / "toys" / "final-rqvae" / f"trial_0001_seed{seed}"
 
 
@@ -438,10 +438,10 @@ def test_only_a_complete_trial_is_rerun(tmp_path, run_trial, git, phase, report,
 @pytest.mark.parametrize("rerun, number", [(_confirm_a, 3), (_final, 1)])
 def test_a_dirty_tree_reruns_nothing(tmp_path, run_trial, git, rerun, number):
     _studies(tmp_path, phase_b=True)
-    git["status"] = " M search/runner.py"
+    git["status"] = " M search/stages.py"
 
     with pytest.raises(RuntimeError) as raised:
         rerun(tmp_path, number)
 
-    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/runner.py"
+    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/stages.py"
     run_trial.assert_not_called()

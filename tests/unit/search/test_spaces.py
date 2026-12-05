@@ -1,8 +1,7 @@
 """
 Tests for search/spaces.py: each space maps a trial's parameters to the config overrides of its stage, the
 distributions are the protocol's, the references are the search-config defaults and lie in their spaces, the
-RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key, and the
-fingerprint changes with exactly the values a space reads.
+RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key.
 """
 import warnings
 
@@ -15,13 +14,12 @@ from optuna.trial import FixedTrial
 from data.loader import INPUT_NORMALIZATIONS
 from search import spaces
 from search.config_io import write_resolved_config
-from search.spaces import Overrides, fingerprint, grid, reference, space
+from search.spaces import Overrides, grid, reference, space
 from search.stages import DRIVER_KEYS, config_parts
 
 DATASETS = ("toys", "music4all_onion")
 QUANTIZERS = ("rqvae", "rqkmeans", "fsq", "rfsq")
 # the five spaces as (phase, quantizer); Phase B is the same for every quantizer
-STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("A", "rqkmeans"), ("B", "rqvae")]
 TPE_STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("B", "rqvae")]
 INVALID_STUDIES = [("confirm", "rqvae"), ("final", "fsq"), ("A", "sasrec")]
 
@@ -122,7 +120,7 @@ def test_phase_b_uses_the_recommender_space_for_every_quantizer(quantizer):
     assert space("B", quantizer) is spaces._recommender
 
 
-@pytest.mark.parametrize("function", [space, reference, grid, fingerprint])
+@pytest.mark.parametrize("function", [space, reference, grid])
 @pytest.mark.parametrize("phase, quantizer", INVALID_STUDIES)
 def test_a_study_other_than_phase_a_or_b_of_a_known_quantizer_is_rejected(function, phase, quantizer):
     with pytest.raises(ValueError):
@@ -197,22 +195,6 @@ def test_the_grid_equals_the_choices_of_the_rqkmeans_space():
     assert grid("A", "rqkmeans") == {name: list(d.choices) for name, d in trial.distributions.items()}
 
 
-def test_the_same_values_give_the_same_fingerprint():
-    assert fingerprint("A", "fsq") == fingerprint("A", "fsq")
-
-
-# value changed -> the studies whose fingerprint changes
-@pytest.mark.parametrize("target, key, value, changed", [
-    (spaces.RQVAE, "lr", (1e-3, 1e-2), {("A", "rqvae")}),
-    (spaces.LEVELS, "2x8", [2] * 6, {("A", "fsq"), ("A", "rfsq")}),
-    (spaces.SIZES, "M", {"d_model": 256, "d_ff": 4096, "num_heads": 12}, {("B", "rqvae")}),
-])
-def test_the_fingerprint_changes_with_exactly_the_values_a_space_reads(monkeypatch, target, key, value, changed):
-    before = {study: fingerprint(*study) for study in STUDIES}
-    monkeypatch.setitem(target, key, value)
-    assert {study for study in STUDIES if fingerprint(*study) != before[study]} == changed
-
-
 @pytest.mark.parametrize("dataset", DATASETS)
 @pytest.mark.parametrize("study, params", ALL_POINTS)
 def test_every_override_key_exists_in_the_search_configs(dataset, study, params, tmp_path):
@@ -227,7 +209,10 @@ def test_every_override_key_exists_in_the_search_configs(dataset, study, params,
 def test_spaces_never_set_what_the_driver_sets(study, params):
     overrides = overrides_of(study, params)
     keys = [*overrides.quantizer, *overrides.recommender]
-    assert [k for k in keys if k in DRIVER_KEYS or k.startswith("seq2seq.checkpoint_metric")] == []
+    metric = "seq2seq.checkpoint_metric"
+    # the metric itself, a key below it, or a section above it that would replace it
+    assert [k for k in keys if k in DRIVER_KEYS or k == metric or k.startswith(f"{metric}.")
+            or metric.startswith(f"{k}.")] == []
 
 
 def test_every_rqkmeans_input_choice_is_an_input_normalization_the_loader_accepts():
