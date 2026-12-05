@@ -2,6 +2,7 @@
 Hyperparameter search with Optuna: one study per dataset, phase and quantizer; the studies of a dataset share a journal.
 
 init creates a study and its first trials, before any worker loads it; work runs its trials, one process per GPU slot.
+confirm reruns a trial with another seed, final a Phase B trial on a new fit; neither is stored in a study.
 """
 import argparse
 import itertools
@@ -16,7 +17,8 @@ import wandb
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.study import MaxTrialsCallback
-from optuna.trial import FixedTrial, TrialState, create_trial
+from optuna.trial import FixedTrial, FrozenTrial, TrialState, create_trial
+from omegaconf import OmegaConf
 
 from search import runner, spaces, stages
 from search.spec import TrialSpec
@@ -26,14 +28,17 @@ ROOT = REPO.parent / "search"
 SEED = 42  # every search trial, so Phase B trial 0 is a Phase A trial with the seed of the others
 TRIALS = {"A": 30, "B": 20}  # complete or pruned trials per study
 MAX_FAILS = 3
+FINAL_EPOCHS_FACTOR = 2  # final runs train 200k steps, twice the search's
 
 
 def storage(root: str | Path, dataset: str) -> JournalStorage:
     return JournalStorage(JournalFileBackend(str(Path(root) / dataset / "journal.log")))
 
 
-def trial_folder(root: str | Path, dataset: str, study_name: str, number: int) -> Path:
-    return Path(root) / dataset / study_name / f"trial_{number:04d}"
+def trial_folder(root: str | Path, dataset: str, study_name: str, number: int, seed: int = SEED) -> Path:
+    """The folder of a trial, or of its rerun with another seed."""
+    name = f"trial_{number:04d}" if seed == SEED else f"trial_{number:04d}_seed{seed}"
+    return Path(root) / dataset / study_name / name
 
 
 def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: int | None = None) -> optuna.Study:
@@ -45,10 +50,8 @@ def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: in
     (Path(root) / dataset).mkdir(parents=True, exist_ok=True)
     if phase == "B":
         # the Phase A trial ran the reference recommender on its own SIDs with the search seed: a Phase B trial
-        source = optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset)).trials[a_trial]
-        # by number, not position; a pruned trial carries its last report as value, so Optuna's check is not enough
-        if source.number != a_trial or source.state != TrialState.COMPLETE:
-            raise ValueError(f"Phase A trial {a_trial} is no complete trial")
+        a_study = optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset))
+        source = _complete_trial(a_study, a_trial)
         fixed = FixedTrial(spaces.reference(phase, quantizer))
         spaces.space(phase, quantizer)(fixed)
         # built before the study, so a failed call leaves no study behind
@@ -74,8 +77,7 @@ def work(root: str | Path, dataset: str, phase: str, quantizer: str) -> None:
     # TPE would sample a fifth point from the four-point space, a duplicate; assumes one process per waiting point
     if grid and not study.get_trials(deepcopy=False, states=(TrialState.WAITING,)):
         raise ValueError(f"{study.study_name} of {dataset} has no waiting point")
-    semids_from = str(trial_folder(root, dataset, f"A-{quantizer}", study.user_attrs["a_trial"])) \
-        if phase == "B" else None
+    semids_from = _semids_from(root, dataset, phase, quantizer, study, SEED)
 
     def objective(trial: optuna.Trial) -> float:
         overrides = spaces.space(phase, quantizer)(trial)
@@ -91,6 +93,59 @@ def work(root: str | Path, dataset: str, phase: str, quantizer: str) -> None:
     study.optimize(objective, n_trials=1 if grid else None, catch=(Exception,), gc_after_trial=True,
                    callbacks=[MaxTrialsCallback(TRIALS[phase], states=(TrialState.COMPLETE, TrialState.PRUNED)),
                               StopAfterFails(MAX_FAILS), clean_up])
+
+
+def confirm(root: str | Path, dataset: str, phase: str, quantizer: str, number: int, seed: int) -> float:
+    """Rerun trial `number` with `seed`; Phase B on the SIDs of its Phase A trial's run with that seed."""
+    _clean_commit()
+    study = optuna.load_study(study_name=f"{phase}-{quantizer}", storage=storage(root, dataset))
+    fixed = FixedTrial(_complete_trial(study, number).params)
+    overrides = spaces.space(phase, quantizer)(fixed)
+    semids_from = _semids_from(root, dataset, phase, quantizer, study, seed)
+    # checked before the runner creates the folder, which would block the retry once the SIDs exist
+    if semids_from is not None and not Path(semids_from, "semids.pt").is_file():
+        raise FileNotFoundError(f"no SIDs in {semids_from}: confirm the Phase A trial with seed {seed} first")
+    spec = TrialSpec(dataset=dataset, quantizer=quantizer, phase="confirm", quantizer_overrides=overrides.quantizer,
+                     recommender_overrides=overrides.recommender, quantizer_seed=seed, recommender_seed=seed,
+                     semids_from=semids_from, run_test=False, source={})
+    return runner.run_trial(spec, trial_folder(root, dataset, study.study_name, number, seed), fixed)
+
+
+def final(root: str | Path, dataset: str, quantizer: str, number: int, seed: int) -> float:
+    """Final run with `seed`: Phase B trial `number` on a new fit of its Phase A trial, 200k steps, tested."""
+    _clean_commit()
+    b_study = optuna.load_study(study_name=f"B-{quantizer}", storage=storage(root, dataset))
+    a_study = optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset))
+    # one FixedTrial per space: both name their learning rate "lr", and a FixedTrial returns a name's first value
+    a_fixed = FixedTrial(_complete_trial(a_study, b_study.user_attrs["a_trial"]).params)
+    b_fixed = FixedTrial(_complete_trial(b_study, number).params)
+    _, parts = stages.config_parts(dataset, quantizer)
+    epochs = OmegaConf.merge(*[OmegaConf.load(part) for part in parts]).seq2seq.num_epochs
+    recommender = {**spaces.space("B", quantizer)(b_fixed).recommender,
+                   "seq2seq.num_epochs": FINAL_EPOCHS_FACTOR * epochs}
+    spec = TrialSpec(dataset=dataset, quantizer=quantizer, phase="final",
+                     quantizer_overrides=spaces.space("A", quantizer)(a_fixed).quantizer,
+                     recommender_overrides=recommender, quantizer_seed=seed, recommender_seed=seed, semids_from=None,
+                     run_test=True, source={})
+    # every final seed in the name, the search seed too
+    folder = Path(root) / dataset / f"final-{quantizer}" / f"trial_{number:04d}_seed{seed}"
+    return runner.run_trial(spec, folder, b_fixed)
+
+
+def _complete_trial(study: optuna.Study, number: int) -> FrozenTrial:
+    """Trial `number` of `study`; ValueError unless it is complete (a pruned trial carries its last report as value)."""
+    trial = study.trials[number]
+    if trial.number != number or trial.state != TrialState.COMPLETE:  # by number: trials[-1] is the last trial
+        raise ValueError(f"{study.study_name} trial {number} is no complete trial")
+    return trial
+
+
+def _semids_from(root: str | Path, dataset: str, phase: str, quantizer: str, study: optuna.Study,
+                 seed: int) -> str | None:
+    """Phase B trains on the SIDs of its Phase A trial's run with `seed`; Phase A fits its own."""
+    if phase == "A":
+        return None
+    return str(trial_folder(root, dataset, f"A-{quantizer}", study.user_attrs["a_trial"], seed))
 
 
 class StopAfterFails:
@@ -131,18 +186,21 @@ def _git(*args: str) -> str:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, function in [("init", init), ("work", work)]:
-        command = commands.add_parser(name, help=function.__doc__)
+    for function in (init, work, confirm, final):
+        command = commands.add_parser(function.__name__, help=function.__doc__)
+        command.set_defaults(function=function)
         command.add_argument("--root", type=Path, default=ROOT)
         command.add_argument("--dataset", required=True)
-        command.add_argument("--phase", choices=["A", "B"], required=True)
+        if function is not final:
+            command.add_argument("--phase", choices=["A", "B"], required=True)
         command.add_argument("--quantizer", required=True)
     commands.choices["init"].add_argument("--a-trial", type=int)
-    args = parser.parse_args(argv)
-    if args.command == "init":
-        init(args.root, args.dataset, args.phase, args.quantizer, args.a_trial)
-    else:
-        work(args.root, args.dataset, args.phase, args.quantizer)
+    for name in ("confirm", "final"):
+        commands.choices[name].add_argument("--trial", dest="number", type=int, required=True)
+        commands.choices[name].add_argument("--seed", type=int, required=True)
+    args = vars(parser.parse_args(argv))
+    del args["command"]
+    args.pop("function")(**args)
 
 
 if __name__ == "__main__":

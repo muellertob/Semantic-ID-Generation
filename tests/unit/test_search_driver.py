@@ -1,6 +1,6 @@
 """
-Tests for search_driver.py on journals in tmp_path, with the repo's search configs; work runs with the runner and git
-mocked.
+Tests for search_driver.py on journals in tmp_path, with the repo's search configs; work, confirm and final run with
+the runner and git mocked.
 """
 import socket
 from unittest.mock import Mock
@@ -15,7 +15,7 @@ from optuna.trial import TrialState
 import search_driver
 from search import spaces
 from search.spec import TrialSpec
-from search_driver import init, storage, work
+from search_driver import confirm, final, init, storage, work
 
 # the protocol's references (search_protocol.md), written out so a changed reference fails here
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
@@ -100,8 +100,10 @@ def test_only_a_complete_phase_a_trial_is_a_source_and_a_refused_one_leaves_no_s
         trial.report(report, step=68)
     study.tell(trial, report if state == TrialState.COMPLETE else None, state=state)
 
-    with pytest.raises(ValueError, match=f"Phase A trial {a_trial} is no complete trial"):
+    with pytest.raises(ValueError) as raised:
         init(tmp_path, "toys", "B", "rqvae", a_trial=a_trial)
+
+    assert str(raised.value) == f"A-rqvae trial {a_trial} is no complete trial"
 
     # a corrected call is not blocked by a half-made study
     assert optuna.get_all_study_names(_journal(tmp_path / "toys")) == ["A-rqvae"]
@@ -310,3 +312,136 @@ def test_the_cuda_cache_and_the_compiler_are_reset_after_every_trial(tmp_path, r
     _work(tmp_path)
 
     assert (cleaned["empty_cache"].call_count, cleaned["reset"].call_count) == (2, 2)
+
+
+# ---- confirm and final ------------------------------------------------------------------------------------------
+
+# a Phase A and a Phase B trial with other values than the references, so each override shows where it came from
+A_TRIAL = {"lr": 5e-3, "beta": 1.0, "latent": 64}
+B_TRIAL = {"lr": 1e-3, "dropout": 0.2, "weight_decay": 1e-4, "size": "M"}
+
+
+def _studies(tmp_path, phase_b=False):
+    """
+    A-rqvae with A_TRIAL as trial 3 (trial 0 the reference, trials 1-2 sampled); with phase_b also B-rqvae from it,
+    B_TRIAL as trial 1.
+    """
+    study = _phase_a_with(tmp_path, *[(0.01, TrialState.COMPLETE)] * 3)
+    study.enqueue_trial(A_TRIAL)
+    _run(study, "A", "rqvae", 0.05)
+    if phase_b:
+        study = init(tmp_path, "toys", "B", "rqvae", a_trial=3)
+        study.enqueue_trial(B_TRIAL)
+        _run(study, "B", "rqvae", 0.05)
+    return study
+
+
+def test_a_phase_a_confirmation_reruns_the_whole_trial_with_its_seed(tmp_path, run_trial, git):
+    _studies(tmp_path)
+
+    confirm(tmp_path, "toys", "A", "rqvae", 3, 7)
+
+    [(spec, folder, fixed)] = [call.args for call in run_trial.call_args_list]
+    assert spec == TrialSpec(
+        dataset="toys", quantizer="rqvae", phase="confirm",
+        quantizer_overrides={"train.learning_rate": 5e-3, "model.beta": 1.0, "model.latent_dimension": 64},
+        recommender_overrides={}, quantizer_seed=7, recommender_seed=7, semids_from=None, run_test=False, source={})
+    assert folder == tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"
+    assert fixed.params == A_TRIAL
+
+
+def _sids(folder):
+    """What the Phase A confirmation's Stage 1 leaves behind."""
+    folder.mkdir(parents=True)
+    (folder / "semids.pt").touch()
+
+
+def test_a_phase_b_confirmation_trains_on_the_sids_of_its_phase_a_trial_with_the_same_seed(tmp_path, run_trial, git):
+    _studies(tmp_path, phase_b=True)
+    _sids(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7")
+
+    confirm(tmp_path, "toys", "B", "rqvae", 1, 7)
+
+    [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
+    # model size M: d_model 256, d_ff 2048, 12 heads
+    assert spec == TrialSpec(
+        dataset="toys", quantizer="rqvae", phase="confirm", quantizer_overrides={},
+        recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
+                               "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12},
+        quantizer_seed=7, recommender_seed=7, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"),
+        run_test=False, source={})
+    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001_seed7"
+
+
+# 42 is the search seed and a final seed: its folder names it too
+@pytest.mark.parametrize("seed", [7, 42])
+def test_a_final_run_fits_the_phase_a_trial_anew_and_trains_the_phase_b_trial_twice_as_long(tmp_path, run_trial, git,
+                                                                                            seed):
+    _studies(tmp_path, phase_b=True)
+
+    final(tmp_path, "toys", "rqvae", 1, seed)
+
+    [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
+    # each stage gets its own trial's lr (5e-3 and 1e-3); 2942 epochs = 2 x Toys' 1471 = 200k steps
+    assert spec == TrialSpec(
+        dataset="toys", quantizer="rqvae", phase="final",
+        quantizer_overrides={"train.learning_rate": 5e-3, "model.beta": 1.0, "model.latent_dimension": 64},
+        recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
+                               "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12,
+                               "seq2seq.num_epochs": 2942},
+        quantizer_seed=seed, recommender_seed=seed, semids_from=None, run_test=True, source={})
+    assert folder == tmp_path / "toys" / "final-rqvae" / f"trial_0001_seed{seed}"
+
+
+def test_a_phase_b_confirmation_without_the_sids_of_its_seed_creates_no_folder(tmp_path, run_trial, git):
+    # the Phase A trial was not confirmed with seed 7, or its Stage 1 overflowed
+    _studies(tmp_path, phase_b=True)
+
+    with pytest.raises(FileNotFoundError) as raised:
+        confirm(tmp_path, "toys", "B", "rqvae", 1, 7)
+
+    assert str(raised.value) == (f"no SIDs in {tmp_path / 'toys' / 'A-rqvae' / 'trial_0003_seed7'}: "
+                                 "confirm the Phase A trial with seed 7 first")
+    run_trial.assert_not_called()
+
+
+def _confirm_a(root, number):
+    confirm(root, "toys", "A", "rqvae", number, 7)
+
+
+def _final(root, number):
+    final(root, "toys", "rqvae", number, 1)
+
+
+# the told trial follows the fixture's: A trial 4 after A trials 0-3, B trial 2 after B trials 0-1
+@pytest.mark.parametrize("phase, report, state, number, rerun", [
+    ("A", 0.04, TrialState.PRUNED, 4, _confirm_a),  # pruned after a report: Optuna stores 0.04 as its value
+    ("A", None, TrialState.FAIL, 4, _confirm_a),  # a crash
+    ("A", 0.04, TrialState.COMPLETE, -1, _confirm_a),  # complete, but -1 is no trial number
+    ("B", 0.04, TrialState.PRUNED, 2, _final),  # the B trial of a final run
+])
+def test_only_a_complete_trial_is_rerun(tmp_path, run_trial, git, phase, report, state, number, rerun):
+    study = _studies(tmp_path, phase_b=phase == "B")
+    trial = study.ask()
+    spaces.space(phase, "rqvae")(trial)
+    if report is not None:
+        trial.report(report, step=68)
+    study.tell(trial, report if state == TrialState.COMPLETE else None, state=state)
+
+    with pytest.raises(ValueError) as raised:
+        rerun(tmp_path, number)
+
+    assert str(raised.value) == f"{phase}-rqvae trial {number} is no complete trial"
+    run_trial.assert_not_called()
+
+
+@pytest.mark.parametrize("rerun, number", [(_confirm_a, 3), (_final, 1)])
+def test_a_dirty_tree_reruns_nothing(tmp_path, run_trial, git, rerun, number):
+    _studies(tmp_path, phase_b=True)
+    git["status"] = " M search/runner.py"
+
+    with pytest.raises(RuntimeError) as raised:
+        rerun(tmp_path, number)
+
+    assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/runner.py"
+    run_trial.assert_not_called()
