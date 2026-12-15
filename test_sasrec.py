@@ -1,26 +1,41 @@
 """
 SASRec testing script.
 
-Evaluates a trained SASRec model on the test split using full-rank evaluation.
+Evaluates a trained SASRec model on the test split (and, under the global temporal split, on
+the cold test split) with the evaluation of the SID models: same rows, input window, metrics and
+meta JSON layout (test_seq2seq.build_meta).
 
 Usage:
     python main.py test-sasrec --config config/config_amazon_sasrec.yaml --model_path models/<id>.pt
 """
 import logging
 import os
+from functools import partial
 
 import torch
 from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
 
 from data.factory import load_sequences
-from data.protocols import check_sasrec_protocol
-from data.sequence import SASRecDataset
+from data.protocols import check_sasrec_protocol, get_split_config
+from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
 from modules.sasrec.model import SASRec
-from train_sasrec import evaluate_metrics
+from test_seq2seq import TEST_K_LIST, build_test_meta, write_meta_json
+from train_sasrec import compute_metrics
 from utils.seed import set_seed
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+def evaluate_test_splits(model, sequences, num_items, max_len, protocol, device, batch_size=128):
+    """The meta of test_seq2seq.build_test_meta, for SASRec."""
+    def report(split):
+        dataset = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode=split)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
+                            collate_fn=partial(sasrec_eval_collate_fn, max_len=max_len))
+        return compute_metrics(model, loader, device, TEST_K_LIST)
+
+    return build_test_meta(report, protocol)
 
 
 def run_testing(config_path, model_path, overrides=None):
@@ -55,7 +70,6 @@ def run_testing(config_path, model_path, overrides=None):
     sequences, num_users, num_items = load_sequences(config)
     logger.info(f"Loaded {num_users} users, {num_items} items")
 
-    test_ds = SASRecDataset(sequences, num_items=num_items, max_len=max_seq_len, mode='test')
 
     # model
     model = SASRec(
@@ -78,15 +92,14 @@ def run_testing(config_path, model_path, overrides=None):
         model.load_state_dict(checkpoint)
     logger.info(f"Loaded model from {model_path}")
 
-    k_list = [1, 5, 10]
-    logger.info("Starting evaluation on test set...")
-    metrics = evaluate_metrics(model, test_ds, device, k_list, num_items)
+    logger.info("Starting evaluation on the test splits...")
+    meta = evaluate_test_splits(model, sequences, num_items, max_seq_len,
+                                get_split_config(config).protocol, device, sc.batch_size)
+    logger.info(f"Test results: {meta['metrics']}")
 
-    logger.info("Test Results:")
-    for k in k_list:
-        logger.info(f"  Recall@{k}: {metrics[f'recall@{k}']:.4f}  NDCG@{k}: {metrics[f'ndcg@{k}']:.4f}")
+    write_meta_json(config, meta)
 
-    return metrics
+    return meta
 
 
 if __name__ == "__main__":

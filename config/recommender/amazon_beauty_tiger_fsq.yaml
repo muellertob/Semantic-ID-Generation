@@ -16,7 +16,7 @@ seq2seq:
   # optimization
   learning_rate: 0.01
   weight_decay: 0.0001
-  use_lr_scheduler: True # TIGER paper: inverse sqrt decay after 10k steps of fixed 0.01 lr
+  use_lr_scheduler: False # TIGER's inverse sqrt decay is not implemented
   warmup_steps: 10000
   batch_size: 256
   
