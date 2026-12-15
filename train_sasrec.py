@@ -1,5 +1,4 @@
 import logging
-import math
 import os
 from functools import partial
 
@@ -12,68 +11,37 @@ from tqdm import tqdm
 
 from data.factory import load_sequences
 from data.protocols import check_sasrec_protocol
-from data.sequence import SASRecDataset, SemanticIDSequenceDataset, sasrec_collate_fn, sasrec_train_collate_fn
+from data.sequence import (SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn,
+                           sasrec_train_collate_fn)
 from modules.sasrec.model import SASRec, sample_negatives
+from train_seq2seq import VALIDATION_K_LIST
+from utils.metrics import MetricAccumulator
 from utils.wandb import get_run_name, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
 
 logger = logging.getLogger(__name__)
 
 
-def evaluate_metrics(model, dataset, device, k_list, num_items):
+def compute_metrics(model, dataloader, device, k_list):
     """
-    Compute retrieval metrics (Recall@K and NDCG@K) for the given SASRecmodel and dataset.
+    Retrieval metrics of SASRec through MetricAccumulator, as for the SID models: the scores at
+    the last position rank all items (padding excluded, seen items not filtered), and the top
+    max(k_list) item IDs enter as one-element tuples of the identity table.
 
-    Args:
-        model: SASRec model
-        dataset: SASRecDataset (eval or test split)
-        device: torch device
-        k_list: list of K values for metrics
-        num_items: total number of items
-
-    Returns:
-        dict with 'recall@k' and 'ndcg@k' for each k in k_list
+    Returns the MetricAccumulator report (see utils/metrics.py).
     """
     model.eval()
-    loader = DataLoader(dataset, batch_size=128, shuffle=False, collate_fn=sasrec_collate_fn)
-
-    recalls = {k: 0.0 for k in k_list}
-    ndcgs = {k: 0.0 for k in k_list}
-    total = 0
-
+    accumulator = MetricAccumulator(k_list=k_list, num_layers=1)
     with torch.no_grad():
-        for batch in loader:
-            item_seq = batch['item_seq'].to(device)     # [B, max_len]
-            target = batch['target_item'].to(device)    # [B]
-            
-            B = item_seq.shape[0]
-            scores = model(item_seq)  # [B, max_len, num_items+1]
-
-            # sequences are left-padded, so the last position is the one we want to evaluate
-            last_scores = scores[:, -1, :]  # [B, num_items+1]
-
-            # exclude padding item (index 0)
-            last_scores[:, 0] = float('-inf')
-
-            # compute metrics
-            for i in range(B):
-                target_id = target[i].item()
-                target_score = last_scores[i, target_id].item()
-                rank = (last_scores[i] > target_score).sum().item() + 1
-
-                for k in k_list:
-                    if rank <= k:
-                        recalls[k] += 1.0
-                        ndcgs[k] += 1.0 / math.log2(rank + 1)
-
-            total += B
-
-    metrics = {}
-    for k in k_list:
-        metrics[f'recall@{k}'] = recalls[k] / total if total > 0 else 0.0
-        metrics[f'ndcg@{k}'] = ndcgs[k] / total if total > 0 else 0.0
-
-    return metrics
+        for batch in dataloader:
+            scores = model(batch['item_seq'].to(device))[:, -1]  # [B, num_items + 1]
+            scores[:, 0] = float('-inf')  # padding is not an item
+            top_items = scores.topk(max(k_list), dim=-1).indices - 1  # raw item IDs
+            accumulator.update(top_items.unsqueeze(-1), batch['target_tuples'].to(device),
+                               user_ids=batch['user_ids'].to(device),
+                               seen_tuples=batch['seen_tuples'].to(device),
+                               is_last=batch['is_last'].to(device))
+    return accumulator.compute()
 
 
 def run_training(config_path, resume_path=None, overrides=None):
@@ -133,10 +101,9 @@ def run_training(config_path, resume_path=None, overrides=None):
     sequences, num_users, num_items = load_sequences(config)
     logger.info(f"Loaded {num_users} users, {num_items} items")
 
-    # the same sub-sequence sampler as the SID models, on the identity table (item i -> (i,))
-    identity_ids = torch.arange(num_items).unsqueeze(1)
-    train_ds = SemanticIDSequenceDataset(sequences, identity_ids, mode='train')
-    eval_ds = SASRecDataset(sequences, num_items=num_items, max_len=max_seq_len, mode='eval')
+    # the same rows, sampler and input window as the SID models, on the identity table
+    train_ds = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode='train')
+    eval_ds = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode='eval')
     g = get_seeded_generator(seed)
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
@@ -145,7 +112,7 @@ def run_training(config_path, resume_path=None, overrides=None):
     )
     eval_loader = DataLoader(
         eval_ds, batch_size=batch_size, shuffle=False,
-        collate_fn=sasrec_collate_fn, num_workers=num_workers,
+        collate_fn=partial(sasrec_eval_collate_fn, max_len=max_seq_len), num_workers=num_workers,
         generator=g, worker_init_fn=seed_worker
     )
 
@@ -181,7 +148,7 @@ def run_training(config_path, resume_path=None, overrides=None):
         patience_counter = checkpoint.get('patience_counter', 0)
         logger.info(f"Resumed from epoch {start_epoch}, best recall@5={best_recall5:.4f}")
 
-    k_list = [1, 5, 10]
+    k_list = VALIDATION_K_LIST
 
     # training loop
     for epoch in range(start_epoch, num_epochs):
@@ -217,11 +184,7 @@ def run_training(config_path, resume_path=None, overrides=None):
         with torch.no_grad():
             for batch in eval_loader:
                 item_seq = batch['item_seq'].to(device)
-                target_item = batch['target_item'].to(device)
-                pos_items = torch.zeros_like(item_seq)
-                pos_items[:, :-1] = item_seq[:, 1:]
-                pos_items[:, -1] = target_item
-                pos_items[item_seq == 0] = 0
+                pos_items = batch['pos_seq'].to(device)
                 neg_items = sample_negatives(pos_items, num_items).to(device)
                 loss = model.compute_loss(item_seq, pos_items, neg_items)
                 eval_loss += loss.item()
@@ -233,9 +196,9 @@ def run_training(config_path, resume_path=None, overrides=None):
 
         # compute metrics every 5 epochs
         if (epoch + 1) % 5 == 0:
-            metrics = evaluate_metrics(model, eval_ds, device, k_list, num_items)
-            for key, val in metrics.items():
-                log_dict[key] = val
+            report = compute_metrics(model, eval_loader, device, k_list)
+            metrics = {f'{name}@{k}': report[name][k] for name in ('recall', 'ndcg') for k in k_list}
+            log_dict.update(metrics)
 
             logger.info(f"Recall@5={metrics.get('recall@5', 0):.4f} | NDCG@5={metrics.get('ndcg@5', 0):.4f}")
 

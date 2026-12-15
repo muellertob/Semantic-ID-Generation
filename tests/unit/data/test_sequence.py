@@ -1,13 +1,13 @@
 """
 Tests for SemanticIDSequenceDataset / collate_fn: full histories, the one place where the
 model input is cut to max_len, and the evaluation-only fields 'seen_tuples' and 'is_last';
-sasrec_train_collate_fn: SASRec input from the sub-sequence sampler.
+sasrec_train_collate_fn / sasrec_eval_collate_fn: SASRec input from the SID data path.
 """
 from unittest.mock import patch
 
 import torch
 from data.sequence import (SemanticIDSequenceDataset, collate_fn, collate_fn_with_augmentation,
-                           sasrec_train_collate_fn)
+                           identity_ids, sasrec_eval_collate_fn, sasrec_train_collate_fn)
 
 # 6 items with 2-layer SIDs: item i -> (i, 10 + i)
 SEMANTIC_IDS = torch.stack([torch.arange(6), torch.arange(6) + 10], dim=1)
@@ -166,3 +166,44 @@ def test_sasrec_batch_keeps_the_last_max_len_history_items():
         batch = sasrec_train_collate_fn(items, max_len=4)
     assert batch["item_seq"].tolist() == [[6, 7, 8, 9]]
     assert batch["pos_seq"].tolist() == [[0, 0, 0, 10]]
+
+
+# ---- sasrec_eval_collate_fn ------------------------------------------------------------
+
+def _eval_rows(history, target):
+    return {"eval": {"userId": torch.tensor([5]), "itemId": [history],
+                     "itemId_fut": torch.tensor([target])}}
+
+
+def _eval_batch(history, target):
+    dataset = SemanticIDSequenceDataset(_eval_rows(history, target), identity_ids(10), mode="eval")
+    return sasrec_eval_collate_fn([dataset[0]], max_len=4)
+
+
+def test_sasrec_eval_batch_keeps_the_last_max_len_items():
+    # history raw 0..5: the last 4 are raw 2..5 -> +1: [3, 4, 5, 6]
+    batch = _eval_batch(list(range(6)), 6)
+    assert batch["item_seq"].tolist() == [[3, 4, 5, 6]]
+
+
+def test_sasrec_eval_batch_is_left_padded():
+    # history raw [0, 1] -> +1, left-padded: [0, 0, 1, 2]
+    batch = _eval_batch([0, 1], 2)
+    assert batch["item_seq"].tolist() == [[0, 0, 1, 2]]
+
+
+def test_sasrec_eval_batch_has_the_target_at_the_last_position_only():
+    # history raw [0, 1], target raw 2 -> pos [0, 0, 0, 3]: the eval loss scores what training scores
+    batch = _eval_batch([0, 1], 2)
+    assert batch["pos_seq"].tolist() == [[0, 0, 0, 3]]
+
+
+def test_sasrec_eval_batch_carries_the_fields_of_the_metric_accumulator():
+    # target, user and the full (uncut) history as identity tuples, raw IDs; one row per user,
+    # so it is the user's last
+    batch = _eval_batch(list(range(6)), 6)
+    assert set(batch) == {"item_seq", "pos_seq", "target_tuples", "user_ids", "seen_tuples", "is_last"}
+    assert batch["target_tuples"].tolist() == [[[6]]]
+    assert batch["user_ids"].tolist() == [5]
+    assert batch["seen_tuples"].tolist() == [[[0], [1], [2], [3], [4], [5]]]
+    assert batch["is_last"].tolist() == [True]
