@@ -217,6 +217,28 @@ def collate_fn_with_augmentation(batch, max_len=None):
     }
 
 
+def sasrec_train_collate_fn(batch, max_len):
+    """
+    Adapts collate_fn_with_augmentation to SASRec, so that all models train with the same
+    sub-sequence sampler. Expects a SemanticIDSequenceDataset built with the identity table
+    (item i -> (i,)).
+
+    Returns:
+        item_seq: [B, max_len] history, 1-based item IDs, left-padded with 0
+        pos_seq: [B, max_len] the target (1-based) at the last position, 0 elsewhere (no loss)
+        user_ids: [B]
+    """
+    sid_batch = collate_fn_with_augmentation(batch, max_len=max_len)
+    history = sid_batch["history_tuples"][..., 0]  # [B, T], right-padded with -1
+    item_seq = torch.zeros(len(history), max_len, dtype=torch.long)
+    for row, items in enumerate(history):
+        items = items[items >= 0] + 1
+        item_seq[row, max_len - len(items):] = items
+    pos_seq = torch.zeros_like(item_seq)
+    pos_seq[:, -1] = sid_batch["target_tuples"][:, 0, 0] + 1
+    return {"item_seq": item_seq, "pos_seq": pos_seq, "user_ids": sid_batch["user_ids"]}
+
+
 class SASRecDataset(Dataset):
     """
     Dataset for SASRec benchmark.

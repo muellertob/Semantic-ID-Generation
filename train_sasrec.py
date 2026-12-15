@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -11,7 +12,7 @@ from tqdm import tqdm
 
 from data.factory import load_sequences
 from data.protocols import check_sasrec_protocol
-from data.sequence import SASRecDataset, sasrec_collate_fn
+from data.sequence import SASRecDataset, SemanticIDSequenceDataset, sasrec_collate_fn, sasrec_train_collate_fn
 from modules.sasrec.model import SASRec, sample_negatives
 from utils.wandb import get_run_name, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
@@ -132,12 +133,14 @@ def run_training(config_path, resume_path=None, overrides=None):
     sequences, num_users, num_items = load_sequences(config)
     logger.info(f"Loaded {num_users} users, {num_items} items")
 
-    train_ds = SASRecDataset(sequences, num_items=num_items, max_len=max_seq_len, mode='train')
+    # the same sub-sequence sampler as the SID models, on the identity table (item i -> (i,))
+    identity_ids = torch.arange(num_items).unsqueeze(1)
+    train_ds = SemanticIDSequenceDataset(sequences, identity_ids, mode='train')
     eval_ds = SASRecDataset(sequences, num_items=num_items, max_len=max_seq_len, mode='eval')
     g = get_seeded_generator(seed)
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
-        collate_fn=sasrec_collate_fn, num_workers=num_workers,
+        collate_fn=partial(sasrec_train_collate_fn, max_len=max_seq_len), num_workers=num_workers,
         generator=g, worker_init_fn=seed_worker
     )
     eval_loader = DataLoader(
@@ -189,15 +192,8 @@ def run_training(config_path, resume_path=None, overrides=None):
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{num_epochs}")
         for batch in pbar:
             item_seq = batch['item_seq'].to(device)
-            target_item = batch['target_item'].to(device)
-                
-            # build training targets: for each position, the positive is the next item
-            pos_items = torch.zeros_like(item_seq)
-            pos_items[:, :-1] = item_seq[:, 1:]
-            pos_items[:, -1] = target_item
-            
-            # ensure that where item_seq is padding, pos_items is also padding
-            pos_items[item_seq == 0] = 0
+            # the target at the last position, 0 elsewhere
+            pos_items = batch['pos_seq'].to(device)
 
             # sample negatives
             neg_items = sample_negatives(pos_items, num_items).to(device)

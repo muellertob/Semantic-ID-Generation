@@ -379,3 +379,27 @@ class TestHistoryExclusion:
 
         for item_id in [2, 3, 4, 6, 7, 8, 9, 11]:
             assert torch.isfinite(last_scores[item_id])
+
+
+# ---------------------------------------------------------------------------
+# Loss at the last position (training batches of sasrec_train_collate_fn)
+# ---------------------------------------------------------------------------
+
+def test_loss_counts_only_the_last_position():
+    # the batch layout of sasrec_train_collate_fn: target at the last position, 0 elsewhere;
+    # the negatives at the other positions must not count either
+    from modules.sasrec.model import SASRec
+
+    torch.manual_seed(0)
+    model = SASRec(num_items=10, hidden_dim=8, num_blocks=1, num_heads=1, max_seq_len=4, dropout=0.0)
+    model.eval()
+    item_seq = torch.tensor([[0, 0, 1, 2], [0, 3, 4, 5]])
+    pos = torch.tensor([[0, 0, 0, 6], [0, 0, 0, 7]])
+    neg = torch.tensor([[8, 8, 8, 8], [9, 9, 9, 9]])
+
+    loss = model.compute_loss(item_seq, pos, neg)
+
+    last = model(item_seq)[:, -1]  # [B, num_items + 1]
+    rows = torch.arange(2)
+    expected = (F.softplus(-last[rows, pos[:, -1]]) + F.softplus(last[rows, neg[:, -1]])).mean()
+    torch.testing.assert_close(loss, expected)
