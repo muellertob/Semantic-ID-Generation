@@ -59,6 +59,41 @@ def get_checkpoint_metric(config):
         raise ValueError(f"seq2seq.checkpoint_metric.k must be one of {VALIDATION_K_LIST}, got {k!r}")
     return metric, k
 
+# defaults of the seq2seq learning-rate schedule keys
+DEFAULT_USE_LR_SCHEDULER = False
+DEFAULT_WARMUP_STEPS = 10000
+DEFAULT_LR_MIN_RATIO = 0.1
+
+
+def check_lr_schedule(seq2seq_config, resuming):
+    """Rejects invalid schedule keys before any data is loaded."""
+    if not seq2seq_config.get('use_lr_scheduler', DEFAULT_USE_LR_SCHEDULER):
+        return
+    if resuming:
+        # resume restores model and optimizer but not the schedule, which would restart at step 0
+        raise ValueError("seq2seq.use_lr_scheduler cannot be combined with --resume")
+    ratio = seq2seq_config.get('lr_min_ratio', DEFAULT_LR_MIN_RATIO)
+    if not 0.0 <= ratio < 1.0:
+        raise ValueError(f"seq2seq.lr_min_ratio must be in [0, 1), got {ratio!r}")
+
+
+def build_lr_scheduler(optimizer, seq2seq_config, warmup_steps, total_steps):
+    """
+    Linear warmup over warmup_steps, then cosine decay to lr_min_ratio x peak at total_steps,
+    as GRID's WarmupCosineSchedulerNonzeroMin. None (constant lr) if use_lr_scheduler is false.
+    """
+    if not seq2seq_config.get('use_lr_scheduler', DEFAULT_USE_LR_SCHEDULER):
+        return None
+    if not 1 <= warmup_steps < total_steps:
+        raise ValueError(f"cosine schedule needs 1 <= warmup_steps < total_steps ({total_steps}), got {warmup_steps}")
+    peak_lr = optimizer.param_groups[0]['lr']
+    warmup = optim.lr_scheduler.LinearLR(optimizer, start_factor=1e-8, end_factor=1.0, total_iters=warmup_steps)
+    cosine = optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps - warmup_steps,
+        eta_min=seq2seq_config.get('lr_min_ratio', DEFAULT_LR_MIN_RATIO) * peak_lr)
+    return optim.lr_scheduler.SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_steps])
+
+
 def evaluate_loss(model, dataloader, device):
     """
     Compute validation loss and return a breakdown of token-level losses.
@@ -159,6 +194,8 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
         
     logger.info(f"Configuration:\n{OmegaConf.to_yaml(config)}")
     
+    check_lr_schedule(config.seq2seq, resuming=resume_path is not None)
+
     seed = config.general.get('seed', 42)
     set_seed(seed)
     
@@ -414,25 +451,12 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
     steps_per_epoch = len(train_loader)
     total_steps = num_epochs * steps_per_epoch
 
-    # fixed lr / inverse square root decay scheduler
-    use_lr_scheduler = config.seq2seq.get('use_lr_scheduler', True)
-    
-    if use_lr_scheduler:
-        if warmup_steps_override is not None:
-             warmup_steps = warmup_steps_override
-        else:
-             warmup_steps = config.seq2seq.get('warmup_steps', 10000)
-             
-        def inverse_sqrt_lambda(step):
-            step = max(1, step)
-            if step < warmup_steps:
-                return 1.0
-            return (warmup_steps / step) ** 0.5
-            
-        last_epoch = global_step - 1 if global_step > 0 else -1
-        scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=inverse_sqrt_lambda, last_epoch=last_epoch)
+    # learning-rate schedule, stepped per batch (None: constant)
+    if warmup_steps_override is not None:
+        warmup_steps = warmup_steps_override
     else:
-        scheduler = None
+        warmup_steps = config.seq2seq.get('warmup_steps', DEFAULT_WARMUP_STEPS)
+    scheduler = build_lr_scheduler(optimizer, config.seq2seq, warmup_steps, total_steps)
     
     # training loop
     logger.info("Starting Training Loop...")
