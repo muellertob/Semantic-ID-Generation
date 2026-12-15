@@ -217,19 +217,18 @@ def collate_fn_with_augmentation(batch, max_len=None):
     }
 
 
-def identity_ids(num_items):
-    """The identity table (item i -> (i,)): SemanticIDSequenceDataset then yields plain item IDs."""
-    return torch.arange(num_items).unsqueeze(1)
-
-
-def _sasrec_input(sid_batch, max_len):
+def sasrec_train_collate_fn(batch, max_len):
     """
-    SASRec input from a batch collated on the identity table.
+    Adapts collate_fn_with_augmentation to SASRec, so that all models train with the same
+    sub-sequence sampler. Expects a SemanticIDSequenceDataset built with the identity table
+    (item i -> (i,)).
 
     Returns:
         item_seq: [B, max_len] history, 1-based item IDs, left-padded with 0
         pos_seq: [B, max_len] the target (1-based) at the last position, 0 elsewhere (no loss)
+        user_ids: [B]
     """
+    sid_batch = collate_fn_with_augmentation(batch, max_len=max_len)
     history = sid_batch["history_tuples"][..., 0]  # [B, T], right-padded with -1
     item_seq = torch.zeros(len(history), max_len, dtype=torch.long)
     for row, items in enumerate(history):
@@ -237,31 +236,58 @@ def _sasrec_input(sid_batch, max_len):
         item_seq[row, max_len - len(items):] = items
     pos_seq = torch.zeros_like(item_seq)
     pos_seq[:, -1] = sid_batch["target_tuples"][:, 0, 0] + 1
-    return item_seq, pos_seq
-
-
-def sasrec_train_collate_fn(batch, max_len):
-    """
-    Adapts collate_fn_with_augmentation to SASRec, so that all models train with the same
-    sub-sequence sampler. Expects a SemanticIDSequenceDataset built with identity_ids.
-
-    Returns item_seq and pos_seq (see _sasrec_input) and user_ids [B].
-    """
-    sid_batch = collate_fn_with_augmentation(batch, max_len=max_len)
-    item_seq, pos_seq = _sasrec_input(sid_batch, max_len)
     return {"item_seq": item_seq, "pos_seq": pos_seq, "user_ids": sid_batch["user_ids"]}
 
 
-def sasrec_eval_collate_fn(batch, max_len):
+class SASRecDataset(Dataset):
     """
-    Adapts collate_fn to SASRec for the eval and test rows, so that all models are evaluated on
-    the same rows with the same input-window rule (the last max_len items). Expects a
-    SemanticIDSequenceDataset built with identity_ids.
+    Dataset for SASRec benchmark.
+    Returns left-padded sequences of 1-based item IDs (0 = padding).
+    """
 
-    Returns item_seq and pos_seq (see _sasrec_input) and the fields MetricAccumulator takes:
-    target_tuples, user_ids, seen_tuples, is_last.
-    """
-    sid_batch = collate_fn(batch, max_len=max_len)
-    item_seq, pos_seq = _sasrec_input(sid_batch, max_len)
-    fields = {key: value for key, value in sid_batch.items() if key != "history_tuples"}
-    return {"item_seq": item_seq, "pos_seq": pos_seq, **fields}
+    def __init__(self, history_data, num_items, max_len=50, mode='train'):
+        """
+        Args:
+            history_data: dict with splits, each containing userId, itemId (the full history), itemId_fut
+            num_items: total number of items in the dataset
+            max_len: length of the model input (the last max_len items of the history)
+            mode: 'train', 'eval', or 'test'
+        """
+        self.num_items = num_items
+        self.max_len = max_len
+        self.mode = mode
+
+        self.user_ids = history_data[mode]['userId']
+        self.item_seqs = history_data[mode]['itemId']
+        self.target_items = history_data[mode]['itemId_fut']
+
+    def __len__(self):
+        return len(self.user_ids)
+
+    def __getitem__(self, idx):
+        raw_seq = torch.as_tensor(self.item_seqs[idx], dtype=torch.long)
+        target = int(self.target_items[idx])
+
+        # the last max_len items of the history, as 1-based IDs
+        items_1based = raw_seq[-self.max_len:] + 1
+        seq_len = len(items_1based)
+
+        # left-pad to max_len with 0
+        item_seq = torch.zeros(self.max_len, dtype=torch.long)
+        if seq_len > 0:
+            item_seq[-seq_len:] = items_1based
+
+        return {
+            'item_seq': item_seq,
+            'target_item': target + 1,  # 1-based
+            'seq_len': seq_len,
+        }
+
+
+def sasrec_collate_fn(batch):
+    """Collate function for SASRecDataset. Stacks fixed-length sequences."""
+    return {
+        'item_seq': torch.stack([b['item_seq'] for b in batch]),
+        'target_item': torch.tensor([b['target_item'] for b in batch], dtype=torch.long),
+        'seq_len': torch.tensor([b['seq_len'] for b in batch], dtype=torch.long),
+    }

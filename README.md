@@ -68,7 +68,6 @@ python main.py train-seq2seq \
 Optional flags:
 - `--resume models/recommender/<checkpoint>.pt` — resume training from a checkpoint
 - `--warmup_steps N` — override warmup steps from config
-- `seq2seq.use_lr_scheduler: true`: linear warmup over `seq2seq.warmup_steps` (default 10000), then cosine decay to `seq2seq.lr_min_ratio` × the peak (default 0.1); not with `--resume`. `false` (default): constant learning rate
 
 ### 4. Test TIGER
 

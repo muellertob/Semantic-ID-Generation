@@ -18,9 +18,6 @@ from utils.seed import set_seed, seed_worker, get_seeded_generator
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-TEST_K_LIST = [5, 10, 20]  # k values of the test metrics, for every model
-
-
 def _metrics_dict(recall, ndcg):
     """Flat {'Recall@k': ..., 'NDCG@k': ...} dict as stored in the meta JSON."""
     out = {}
@@ -58,29 +55,6 @@ def build_meta(report, protocol):
     if protocol == 'gts':
         meta["counts"] = {"num_users": int(report['num_users']), "num_rows": int(report['total_samples'])}
     return meta
-
-def build_test_meta(report, protocol):
-    """
-    Meta JSON of a test run: build_meta of the test split and, under 'gts', meta['cold'] for the
-    cold test split (counts only, no metrics, when it is empty).
-
-    Args:
-        report: callable split name -> MetricAccumulator report of that split
-        protocol: the split protocol ('loo' or 'gts')
-    """
-    meta = build_meta(report('test'), protocol)
-    if protocol == 'gts':
-        cold = report('test_cold')
-        meta["cold"] = (build_meta(cold, protocol) if cold['total_samples'] > 0
-                        else {"counts": {"num_users": 0, "num_rows": 0}})
-    return meta
-
-def write_meta_json(config, meta):
-    """Writes the meta to general.meta_json if the config sets it."""
-    if config.general.get('meta_json', None):
-        os.makedirs(os.path.dirname(config.general.meta_json), exist_ok=True)
-        with open(config.general.meta_json, 'w') as f:
-            json.dump(meta, f)
 
 def run_testing(config_path, semantic_ids_path, model_path, overrides=None):
     """
@@ -159,6 +133,8 @@ def run_testing(config_path, semantic_ids_path, model_path, overrides=None):
             worker_init_fn=seed_worker
         )
     
+    test_loader = make_loader('test')
+    
     # initialize model
     model = TigerSeq2Seq(
         codebook_layers=config.seq2seq.get('codebook_layers', 3),
@@ -194,9 +170,10 @@ def run_testing(config_path, semantic_ids_path, model_path, overrides=None):
         
     logger.info("Starting Evaluation on Test Set...")
 
-    k_list = TEST_K_LIST
-    meta = build_test_meta(lambda split: compute_metrics(model, make_loader(split), device, k_list=k_list),
-                           protocol)
+    # compute metrics with standard k list
+    k_list = [5, 10, 20]
+    report = compute_metrics(model, test_loader, device, k_list=k_list)
+    meta = build_meta(report, protocol)
     avg_recall = {k: meta["metrics"][f"Recall@{k}"] for k in k_list}
     avg_ndcg = {k: meta["metrics"][f"NDCG@{k}"] for k in k_list}
     avg_hierarchical = meta["hierarchical"]
@@ -213,9 +190,24 @@ def run_testing(config_path, semantic_ids_path, model_path, overrides=None):
     if "seen_at_k" in meta:
         logger.info(f"Seen items in top-k slots: {meta['seen_at_k']} | users with a seen item in top-k: {meta.get('users_with_seen_at_k')}")
     
-    if "cold" in meta:
-        logger.info(f"Cold test results: {meta['cold'].get('metrics', meta['cold']['counts'])}")
-    write_meta_json(config, meta)
+    # cold-start test split (global temporal split only): meta['cold'] in the layout of build_meta;
+    # an empty split gets counts only, no metrics
+    if protocol == 'gts':
+        logger.info("Starting Evaluation on Cold Test Set...")
+        report_cold = compute_metrics(model, make_loader('test_cold'), device, k_list=k_list)
+        if report_cold['total_samples'] > 0:
+            meta["cold"] = build_meta(report_cold, protocol)
+            logger.info(f"Cold test results: {meta['cold']['metrics']}")
+        else:
+            logger.warning("Cold test split is empty.")
+            meta["cold"] = {"counts": {"num_users": 0, "num_rows": 0}}
+        
+    # write metadata JSON if path provided
+    if config.general.get('meta_json', None):
+        meta_json_path = config.general.meta_json
+        os.makedirs(os.path.dirname(meta_json_path), exist_ok=True)
+        with open(meta_json_path, 'w') as f:
+            json.dump(meta, f)
 
     return avg_recall, avg_ndcg, avg_hierarchical
 

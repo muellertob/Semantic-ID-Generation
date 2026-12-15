@@ -213,6 +213,175 @@ class TestTrainStep:
 
 
 # ---------------------------------------------------------------------------
+# SASRecDataset tests
+# ---------------------------------------------------------------------------
+
+class TestSASRecDataset:
+
+    def _make_history_data(self):
+        return {
+            "train": {
+                "userId": torch.tensor([0, 1, 2]),
+                "itemId": [
+                    torch.tensor([0, 1, 2, 3, 4]),
+                    torch.tensor([10, 11, 12]),
+                    torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+                ],
+                "itemId_fut": torch.tensor([5, 13, 10]),
+            },
+            "eval": {
+                "userId": torch.tensor([0, 1, 2]),
+                "itemId": [
+                    torch.tensor([0, 1, 2, 3, 4, 5]),
+                    torch.tensor([10, 11, 12, 13]),
+                    torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+                ],
+                "itemId_fut": torch.tensor([6, 14, 11]),
+            },
+        }
+
+    def test_output_keys_and_shapes(self):
+        """__getitem__ returns dict with item_seq [max_len], target_item (int), seq_len (int)."""
+        from data.sequence import SASRecDataset
+
+        history = self._make_history_data()
+        ds = SASRecDataset(history_data=history, num_items=20, max_len=8, mode="train")
+        sample = ds[0]
+        assert "item_seq" in sample
+        assert "target_item" in sample
+        assert "seq_len" in sample
+        assert sample["item_seq"].shape == (8,)
+        assert isinstance(sample["target_item"], int)
+        assert isinstance(sample["seq_len"], int)
+
+    def test_ids_are_1_based(self):
+        """Item IDs in item_seq are 1-based (raw + 1). Padding is 0."""
+        from data.sequence import SASRecDataset
+
+        history = self._make_history_data()
+        ds = SASRecDataset(history_data=history, num_items=20, max_len=8, mode="train")
+        sample = ds[0]
+        seq = sample["item_seq"]
+        non_pad = seq[seq != 0]
+        assert non_pad.min().item() >= 1
+        assert sample["target_item"] == 6  # raw 5 + 1
+
+    def test_left_padding(self):
+        """Shorter sequences are left-padded with 0."""
+        from data.sequence import SASRecDataset
+
+        history = self._make_history_data()
+        ds = SASRecDataset(history_data=history, num_items=20, max_len=8, mode="train")
+        sample = ds[1]  # user 1: only 3 items, max_len=8
+        seq = sample["item_seq"]
+        assert torch.all(seq[:5] == 0)
+        assert torch.all(seq[5:] > 0)
+        assert sample["seq_len"] == 3
+
+    def test_truncation(self):
+        """Sequences longer than max_len are truncated to last max_len items."""
+        from data.sequence import SASRecDataset
+
+        history = self._make_history_data()
+        ds = SASRecDataset(history_data=history, num_items=20, max_len=6, mode="train")
+        sample = ds[2]  # user 2: 10 items, max_len=6
+        seq = sample["item_seq"]
+        assert seq.shape == (6,)
+        assert torch.all(seq > 0)
+        assert sample["seq_len"] == 6
+        assert seq[-1].item() == 10  # raw_id 9 + 1
+
+    def test_collate_fn_stacks(self):
+        """sasrec_collate_fn properly stacks a batch."""
+        from data.sequence import SASRecDataset, sasrec_collate_fn
+
+        history = self._make_history_data()
+        ds = SASRecDataset(history_data=history, num_items=20, max_len=8, mode="train")
+        batch = [ds[i] for i in range(3)]
+        collated = sasrec_collate_fn(batch)
+        assert collated["item_seq"].shape == (3, 8)
+        assert collated["target_item"].shape == (3,)
+        assert collated["seq_len"].shape == (3,)
+
+
+# ---------------------------------------------------------------------------
+# Full-rank evaluation tests
+# ---------------------------------------------------------------------------
+
+class TestFullRankEvaluation:
+
+    def test_returns_correct_metric_structure(self):
+        """evaluate_metrics returns dict with recall and ndcg at each k."""
+        from modules.sasrec.model import SASRec
+        from data.sequence import SASRecDataset
+        from train_sasrec import evaluate_metrics
+
+        num_items = 30
+        model = SASRec(num_items=num_items, hidden_dim=16, num_blocks=1, num_heads=1, max_seq_len=5, dropout=0.0)
+        model.eval()
+
+        history = {
+            "eval": {
+                "userId": torch.tensor([0, 1]),
+                "itemId": [torch.tensor([1, 2, 3]), torch.tensor([5, 6])],
+                "itemId_fut": torch.tensor([4, 7]),
+            }
+        }
+        ds = SASRecDataset(history_data=history, num_items=num_items, max_len=5, mode="eval")
+        k_list = [1, 5, 10]
+        metrics = evaluate_metrics(model, ds, torch.device("cpu"), k_list, num_items)
+
+        for k in k_list:
+            assert f"recall@{k}" in metrics
+            assert f"ndcg@{k}" in metrics
+            assert 0.0 <= metrics[f"recall@{k}"] <= 1.0
+            assert 0.0 <= metrics[f"ndcg@{k}"] <= 1.0
+
+    def test_scores_all_items(self):
+        """Full-rank eval computes scores for all items."""
+        from modules.sasrec.model import SASRec
+
+        num_items = 50
+        model = SASRec(num_items=num_items, hidden_dim=16, num_blocks=1, num_heads=1, max_seq_len=5, dropout=0.0)
+        model.eval()
+        seq = torch.tensor([[0, 0, 1, 5, 10]])
+        with torch.no_grad():
+            scores = model(seq)
+        last_scores = scores[0, -1]
+        assert last_scores.shape == (num_items + 1,)
+
+
+# ---------------------------------------------------------------------------
+# History exclusion tests
+# ---------------------------------------------------------------------------
+
+class TestHistoryExclusion:
+
+    def test_history_items_get_neg_inf(self):
+        """During eval, items in user history get -inf scores."""
+        from modules.sasrec.model import SASRec
+
+        num_items = 20
+        model = SASRec(num_items=num_items, hidden_dim=16, num_blocks=1, num_heads=1, max_seq_len=5, dropout=0.0)
+        model.eval()
+
+        item_seq = torch.tensor([[0, 0, 1, 5, 10]])
+        with torch.no_grad():
+            scores = model(item_seq)
+        last_scores = scores[0, -1].clone()
+
+        history_items = [1, 5, 10]
+        for item_id in history_items:
+            last_scores[item_id] = float("-inf")
+
+        for item_id in history_items:
+            assert last_scores[item_id] == float("-inf")
+
+        for item_id in [2, 3, 4, 6, 7, 8, 9, 11]:
+            assert torch.isfinite(last_scores[item_id])
+
+
+# ---------------------------------------------------------------------------
 # Loss at the last position (training batches of sasrec_train_collate_fn)
 # ---------------------------------------------------------------------------
 

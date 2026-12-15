@@ -4,8 +4,7 @@ Integration tests for the training orchestration script (train_seq2seq.py).
 Verifies:
   - Initial training run saves a checkpoint when recall improves
   - Resuming from checkpoint restores optimizer state
-  - the --warmup_steps flag overrides seq2seq.warmup_steps
-  - the learning-rate schedule (linear warmup, cosine to lr_min_ratio x peak; off by default) and the checks of its keys
+  - warmup_steps_override produces a decaying LR after warmup
   - Config overrides are respected
   - eval_delay_epochs skips retrieval metrics calculation during warmup phase
   - the seq2seq.checkpoint_metric block ({metric, k}) selects the metric for checkpointing / early stopping
@@ -17,11 +16,12 @@ Fixtures (seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences
 are defined in tests/integration/conftest.py.
 """
 import logging
+import math
 import sys
 import pytest
 import torch
 import os
-from unittest.mock import ANY, MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 from torch.utils.data import DataLoader
 from omegaconf import OmegaConf
 
@@ -199,114 +199,60 @@ class TestResumeTraining:
 
 class TestWarmupOverride:
 
-    @patch("train_seq2seq.compute_metrics", return_value=FAKE_REPORT)
+    @patch("train_seq2seq.compute_metrics",
+           return_value=FAKE_REPORT)
     @patch("train_seq2seq.load_sequences")
     @patch("train_seq2seq.TigerSeq2Seq")
-    def test_warmup_steps_flag_overrides_the_config(
+    def test_warmup_override_produces_decaying_lr(
             self, mock_model_class, mock_load_data, _,
-            seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences):
-        # the fixture config sets seq2seq.warmup_steps 100; the flag value 3 must reach the scheduler
-        # fixture: 10 training rows, batch 2, 2 epochs -> 10 steps
+            tmp_path, seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences):
+        """
+        With warmup_steps_override equal to steps_per_epoch and num_epochs=2:
+          - steps_per_epoch = ceil(train_samples / batch_size)
+          - total_steps = 2 * steps_per_epoch
+          - warmup_steps = steps_per_epoch, decay_steps = steps_per_epoch
+          - resume fast-forwards steps_per_epoch steps (end of warmup) → LR enters cosine decay
+          - 1 more epoch completes cosine decay → LR ≈ eta_min (1e-5)
+        LR must be < initial learning_rate (0.01).
+        """
         from train_seq2seq import run_training
+
         mock_model_class.return_value = mock_seq2seq_model
         mock_load_data.return_value = (mock_amazon_sequences, 10, 20)
-        _, config_path = seq2seq_config
-        with patch("train_seq2seq.build_lr_scheduler", return_value=None) as mock_build:
-            run_training(config_path, semids_path, warmup_steps_override=3,
-                         overrides=["seq2seq.use_lr_scheduler=true"])
-        assert mock_build.call_args == call(ANY, ANY, 3, 10)
+        config, config_path = seq2seq_config
 
+        # derive steps_per_epoch from the fixture data so the warmup math stays
+        # consistent even if batch_size or dataset size changes.
+        train_samples = len(mock_amazon_sequences["train"]["userId"])  # 10
+        batch_size = config["seq2seq"]["batch_size"]                   # 2
+        steps_per_epoch = math.ceil(train_samples / batch_size)        # 5
+        warmup_steps_override = steps_per_epoch
 
-def _lr_after_steps(scheduler, optimizer, steps):
-    """The learning rate after `steps` optimizer steps, each followed by a scheduler step."""
-    for _ in range(steps):
-        optimizer.step()
-        scheduler.step()
-    return scheduler.get_last_lr()[0]
+        checkpoint_path = _run_and_save_checkpoint(tmp_path, config_path, semids_path)
+        assert os.path.exists(checkpoint_path), "Precondition: phase-1 checkpoint must exist"
 
+        # resume with warmup_steps_override and capture the LambdaLR
+        captured_schedulers = []
+        import torch.optim as optim
+        original_lambda = optim.lr_scheduler.LambdaLR
 
-def _adam(lr=0.01):
-    return torch.optim.Adam([torch.nn.Parameter(torch.zeros(1))], lr=lr)
+        def capture_lambda(*args, **kwargs):
+            sched = original_lambda(*args, **kwargs)
+            captured_schedulers.append(sched)
+            return sched
 
+        with patch("train_seq2seq.optim.lr_scheduler.LambdaLR",
+                   side_effect=capture_lambda):
+            run_training(config_path, semids_path,
+                         resume_path=checkpoint_path,
+                         warmup_steps_override=warmup_steps_override)
 
-# Cosine fixture: peak lr 0.01, warmup 2 steps, 10 steps in all, so the cosine part has 8 steps
-# and ends at lr_min_ratio 0.1 x 0.01 = 0.001.
-#   step | phase  | lr
-#   0    | warmup | 0.01 x 1e-8 = 1e-10 (LinearLR start_factor)
-#   1    | warmup | 0.01 x (1e-8 + (1 - 1e-8) / 2) = 0.005 + 5e-11
-#   2    | cosine | 0.01 (start of the cosine part, t = 0)
-#   6    | cosine | 0.001 + 0.009 x (1 + cos(pi x 4/8)) / 2 = 0.0055
-#   10   | cosine | 0.001 (t = T = 8)
-COSINE = {"use_lr_scheduler": True, "lr_min_ratio": 0.1}
-
-
-class TestLrSchedule:
-
-    @pytest.mark.parametrize("steps, expected", [(0, 1e-10), (1, 0.005 + 5e-11), (2, 0.01)])
-    def test_cosine_warms_up_linearly_to_the_peak(self, steps, expected):
-        optimizer = _adam()
-        from train_seq2seq import build_lr_scheduler
-        scheduler = build_lr_scheduler(optimizer, COSINE, warmup_steps=2, total_steps=10)
-        assert _lr_after_steps(scheduler, optimizer, steps) == pytest.approx(expected, rel=1e-9)
-
-    @pytest.mark.parametrize("steps, expected", [(6, 0.0055), (10, 0.001)])
-    def test_cosine_follows_the_cosine_down_to_lr_min_ratio_times_the_peak(self, steps, expected):
-        optimizer = _adam()
-        from train_seq2seq import build_lr_scheduler
-        scheduler = build_lr_scheduler(optimizer, COSINE, warmup_steps=2, total_steps=10)
-        assert _lr_after_steps(scheduler, optimizer, steps) == pytest.approx(expected, rel=1e-9)
-
-    # None: the training loop keeps the lr constant; a missing key must not switch the schedule on
-    @pytest.mark.parametrize("seq2seq_block", [{"use_lr_scheduler": False}, {}])
-    def test_without_use_lr_scheduler_the_learning_rate_is_constant(self, seq2seq_block):
-        from train_seq2seq import build_lr_scheduler
-        assert build_lr_scheduler(_adam(), seq2seq_block, warmup_steps=2, total_steps=10) is None
-
-    @pytest.mark.parametrize("warmup_steps", [0, 10, 11])
-    def test_cosine_needs_warmup_between_one_and_the_total_steps(self, warmup_steps):
-        from train_seq2seq import build_lr_scheduler
-        with pytest.raises(ValueError, match="1 <= warmup_steps < total_steps"):
-            build_lr_scheduler(_adam(), COSINE, warmup_steps=warmup_steps, total_steps=10)
-
-    @pytest.mark.parametrize("ratio", [-0.1, 1.0])
-    def test_lr_min_ratio_outside_zero_to_one_is_rejected(self, ratio):
-        from train_seq2seq import check_lr_schedule
-        with pytest.raises(ValueError, match="lr_min_ratio must be in"):
-            check_lr_schedule({**COSINE, "lr_min_ratio": ratio}, resuming=False)
-
-    @patch("train_seq2seq.load_sequences")
-    def test_scheduler_with_resume_fails_before_loading_data(
-            self, mock_load_data, tmp_path, seq2seq_config, semids_path):
-        # the schedule is not restored on resume and would restart at step 0
-        from train_seq2seq import run_training
-        _, config_path = seq2seq_config
-        with pytest.raises(ValueError, match="cannot be combined with --resume"):
-            run_training(config_path, semids_path, resume_path=str(tmp_path / "ckpt.pt"),
-                         overrides=["seq2seq.use_lr_scheduler=true"])
-        mock_load_data.assert_not_called()
-
-    @patch("train_seq2seq.compute_metrics", return_value=FAKE_REPORT)
-    @patch("train_seq2seq.load_sequences")
-    @patch("train_seq2seq.TigerSeq2Seq")
-    def test_cosine_spans_all_steps_of_the_run(
-            self, mock_model_class, mock_load_data, _,
-            seq2seq_config, semids_path, mock_seq2seq_model, mock_amazon_sequences):
-        # fixture: 10 rows, batch 2, 2 epochs -> 10 steps; the last step reaches 0.1 x lr 0.01
-        from train_seq2seq import run_training, build_lr_scheduler
-        mock_model_class.return_value = mock_seq2seq_model
-        mock_load_data.return_value = (mock_amazon_sequences, 10, 20)
-        _, config_path = seq2seq_config
-        built = []
-
-        def _capture(*args, **kwargs):
-            built.append(build_lr_scheduler(*args, **kwargs))
-            return built[-1]
-
-        with patch("train_seq2seq.build_lr_scheduler", side_effect=_capture) as mock_build:
-            run_training(config_path, semids_path, overrides=[
-                "seq2seq.use_lr_scheduler=true", "seq2seq.warmup_steps=2", "seq2seq.lr_min_ratio=0.1"])
-        assert mock_build.call_args == call(ANY, ANY, 2, 10)
-        assert built[0].get_last_lr()[0] == pytest.approx(0.001, rel=1e-9)
+        assert len(captured_schedulers) == 1, "LambdaLR must be created exactly once"
+        last_lr = captured_schedulers[0].get_last_lr()[0]
+        assert last_lr < config["seq2seq"]["learning_rate"], (
+            f"LR ({last_lr:.6f}) must be below initial LR "
+            f"({config['seq2seq']['learning_rate']}) after warmup completes"
+        )
 
 
 class TestConfigOverrides:
@@ -381,6 +327,7 @@ class TestEvalDelayEpochs:
 def _write_resume_checkpoint(path, model_state_dict, metric_key, metric_value):
     """A resumable checkpoint that stores the metric under metric_key, as save_checkpoint does."""
     optimizer = torch.optim.Adam([torch.nn.Parameter(torch.randn(1))])
+    torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)  # adds 'initial_lr' to the param groups
     torch.save({
         "epoch": 0,
         "model_state_dict": model_state_dict,
