@@ -1,6 +1,7 @@
 """
-Integration tests for train_sasrec.py: the training loop trains on the sub-sequence sampler, and
-compute_metrics ranks all items at the last position through MetricAccumulator.
+Integration tests for train_sasrec.py: the training loop trains on the sub-sequence sampler,
+keeps the checkpoint with the best validation metric, and compute_metrics ranks all items at the
+last position through MetricAccumulator.
 """
 import math
 from unittest.mock import MagicMock, patch
@@ -13,35 +14,119 @@ import train_sasrec
 from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
 from modules.sasrec.model import SASRec
 from train_sasrec import compute_metrics
+from train_seq2seq import save_checkpoint
 from utils.metrics import MetricAccumulator
 
 
-def test_training_loop_trains_on_the_sub_sequence_sampler(tmp_path):
-    # one user with history raw [0] and target raw 1: the sampler's only sub-sequence
-    # -> +1, left-padded: input [0, 0, 0, 1], target 2 at the last position
-    history = {
-        "train": {"userId": torch.tensor([0]), "itemId": [[0]], "itemId_fut": torch.tensor([1])},
-        "eval": {"userId": torch.tensor([0]), "itemId": [[0, 1]], "itemId_fut": torch.tensor([2])},
-    }
-    config = {
-        "sasrec": {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0, "max_seq_len": 4,
-                   "learning_rate": 0.001, "batch_size": 8, "num_epochs": 1},
-        "data": {"dataset": "amazon", "category": "toys"},
-        "general": {"seed": 1, "use_wandb": False, "save_model": False, "device": "cpu"},
-    }
-    config_path = str(tmp_path / "sasrec.yaml")
-    OmegaConf.save(OmegaConf.create(config), config_path)
+# one user with history raw [0] and target raw 1 (the sampler's only sub-sequence), one eval row
+HISTORY = {
+    "train": {"userId": torch.tensor([0]), "itemId": [[0]], "itemId_fut": torch.tensor([1])},
+    "eval": {"userId": torch.tensor([0]), "itemId": [[0, 1]], "itemId_fut": torch.tensor([2])},
+}
+NUM_ITEMS = 10  # at least the largest validation k: the last epoch ranks the top 10
+SASREC = {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0, "max_seq_len": 4,
+          "learning_rate": 0.001, "batch_size": 8, "num_epochs": 1}
 
+
+def _config_path(tmp_path, save_model=False, **sasrec):
+    config = {
+        "sasrec": {**SASREC, **sasrec},
+        "data": {"dataset": "amazon", "category": "toys"},
+        "general": {"seed": 1, "use_wandb": False, "save_model": save_model, "device": "cpu"},
+    }
+    path = str(tmp_path / "sasrec.yaml")
+    OmegaConf.save(OmegaConf.create(config), path)
+    return path
+
+
+def test_training_loop_trains_on_the_sub_sequence_sampler(tmp_path):
+    # the sub-sequence [0] -> 1, +1 and left-padded: input [0, 0, 0, 1], target 2 at the last position
     # (sequences, num_users, num_items)
-    with patch("train_sasrec.load_sequences", return_value=(history, 1, 5)), \
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
          patch.object(SASRec, "compute_loss", autospec=True,
                       side_effect=SASRec.compute_loss) as compute_loss:
-        train_sasrec.run_training(config_path)
+        train_sasrec.run_training(_config_path(tmp_path))
 
     # first call = the training batch; the eval loss follows
     _, item_seq, pos_items, _ = compute_loss.call_args_list[0].args
     assert item_seq.tolist() == [[0, 0, 0, 1]]
     assert pos_items.tolist() == [[0, 0, 0, 2]]
+
+
+# ---- checkpoint selection ----------------------------------------------------------------
+# compute_metrics is replaced by fixed reports, one per evaluation, and save_checkpoint by a Mock;
+# each saved checkpoint is read back as (epoch index, value, metric name).
+NDCG10 = {"metric": "ndcg", "k": 10}
+
+
+def _report(ndcg10, recall5=0.1):
+    return {"recall": {5: recall5, 10: 0.5}, "ndcg": {5: 0.1, 10: ndcg10}}
+
+
+def _train(tmp_path, monkeypatch, reports, resume_path=None, **sasrec):
+    """Runs training; returns the compute_metrics Mock and the saved (epoch, value, name) list."""
+    monkeypatch.chdir(tmp_path)  # the checkpoint folder is relative to the working directory
+    config_path = _config_path(tmp_path, save_model=True, **sasrec)
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
+         patch("train_sasrec.compute_metrics", side_effect=reports) as compute, \
+         patch("train_sasrec.save_checkpoint") as save:
+        train_sasrec.run_training(config_path, resume_path=resume_path)
+    saved = [(c.args[4], c.args[5], c.args[7]) for c in save.call_args_list]
+    return compute, saved
+
+
+def test_invalid_checkpoint_metric_fails_before_data_is_loaded(tmp_path):
+    config_path = _config_path(tmp_path, checkpoint_metric={"metric": "ndcg", "k": 20})
+    with patch("train_sasrec.load_sequences") as load, \
+         pytest.raises(ValueError, match="sasrec.checkpoint_metric.k"):
+        train_sasrec.run_training(config_path)
+    load.assert_not_called()
+
+
+def test_the_configured_metric_picks_the_checkpoint(tmp_path, monkeypatch):
+    # Recall@5 rises at every evaluation, NDCG@10 peaks at the second (epoch index 1)
+    reports = [_report(0.2, recall5=0.1), _report(0.4, recall5=0.2), _report(0.3, recall5=0.3)]
+    _, saved = _train(tmp_path, monkeypatch, reports,
+                      num_epochs=3, eval_epoch_interval=1, checkpoint_metric=NDCG10)
+    assert saved == [(0, 0.2, "ndcg@10"), (1, 0.4, "ndcg@10")]
+
+
+def test_a_tie_keeps_the_earlier_checkpoint(tmp_path, monkeypatch):
+    # NDCG@10 0.2 -> 0.3 -> 0.3: the third evaluation is no improvement
+    reports = [_report(0.2), _report(0.3), _report(0.3)]
+    _, saved = _train(tmp_path, monkeypatch, reports,
+                      num_epochs=3, eval_epoch_interval=1, checkpoint_metric=NDCG10)
+    assert saved == [(0, 0.2, "ndcg@10"), (1, 0.3, "ndcg@10")]
+
+
+def test_training_runs_all_epochs_without_early_stopping(tmp_path, monkeypatch):
+    # two evaluations without improvement (patience would stop here); the 4th epoch is still
+    # reached and its better model saved
+    reports = [_report(0.4), _report(0.1), _report(0.1), _report(0.5)]
+    _, saved = _train(tmp_path, monkeypatch, reports,
+                      num_epochs=4, eval_epoch_interval=1, checkpoint_metric=NDCG10)
+    assert saved == [(0, 0.4, "ndcg@10"), (3, 0.5, "ndcg@10")]
+
+
+def test_evaluation_runs_every_interval_and_on_the_last_epoch(tmp_path, monkeypatch):
+    # 7 epochs, interval 5: evaluations after epochs 5 and 7 (indices 4, 6); rising values save both
+    reports = [_report(0.1), _report(0.2)]
+    _, saved = _train(tmp_path, monkeypatch, reports,
+                      num_epochs=7, eval_epoch_interval=5, checkpoint_metric=NDCG10)
+    assert saved == [(4, 0.1, "ndcg@10"), (6, 0.2, "ndcg@10")]
+
+
+def test_resume_restores_the_best_value_from_its_key(tmp_path, monkeypatch):
+    # stored best NDCG@10 0.5 at epoch index 0; the one resumed epoch reaches 0.4, no improvement
+    model = SASRec(num_items=NUM_ITEMS, hidden_dim=8, num_blocks=1, num_heads=1, max_seq_len=4, dropout=0.0)
+    optimizer = torch.optim.Adam(model.parameters())
+    resume_path = str(tmp_path / "resume.pt")
+    save_checkpoint(model, optimizer, None, None, 0, 0.5, resume_path, "ndcg@10")
+
+    compute, saved = _train(tmp_path, monkeypatch, [_report(0.4)], resume_path=resume_path,
+                            num_epochs=2, eval_epoch_interval=1, checkpoint_metric=NDCG10)
+    assert compute.call_count == 1
+    assert saved == []
 
 
 # ---- compute_metrics -------------------------------------------------------------------

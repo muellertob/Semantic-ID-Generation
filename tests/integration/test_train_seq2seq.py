@@ -417,6 +417,18 @@ class TestCheckpointMetric:
         seq2seq = {} if block is None else {"checkpoint_metric": block}
         assert get_checkpoint_metric(OmegaConf.create({"seq2seq": seq2seq})) == expected
 
+    @pytest.mark.parametrize("block, expected", [
+        (None, ("recall", 5)),
+        ({"metric": "ndcg", "k": 10}, ("ndcg", 10)),
+    ])
+    def test_get_checkpoint_metric_reads_the_given_section(self, block, expected):
+        # a seq2seq block that differs from the sasrec one shows which section is read
+        from train_seq2seq import get_checkpoint_metric
+        sasrec = {} if block is None else {"checkpoint_metric": block}
+        config = OmegaConf.create({"seq2seq": {"checkpoint_metric": {"metric": "recall", "k": 10}},
+                                   "sasrec": sasrec})
+        assert get_checkpoint_metric(config, section="sasrec") == expected
+
     @pytest.mark.parametrize("bad, message", [
         ({"metric": "mrr", "k": 5}, "metric must be"),
         ({"metric": "NDCG", "k": 10}, "metric must be"),

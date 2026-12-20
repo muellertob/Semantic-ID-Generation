@@ -29,6 +29,7 @@ if torch.cuda.is_available():
     torch.backends.cudnn.allow_tf32 = True
 
 VALIDATION_K_LIST = [5, 10]  # k values of the validation retrieval metrics; checkpoint_metric must use one of them
+DEFAULT_EVAL_EPOCH_INTERVAL = 5  # epochs between validations, for the seq2seq and SASRec trainers
 
 def save_checkpoint(model, optimizer, scheduler, scaler, epoch, metric_val, path, metric_name="recall@5"):
     raw_model = getattr(model, '_orig_mod', model)
@@ -41,22 +42,23 @@ def save_checkpoint(model, optimizer, scheduler, scaler, epoch, metric_val, path
         metric_name: metric_val,
     }, path)
 
-def get_checkpoint_metric(config):
+def get_checkpoint_metric(config, section='seq2seq'):
     """
-    Reads the optional seq2seq.checkpoint_metric block: the validation metric that selects the
-    checkpoint and drives early stopping.
+    Reads the optional <section>.checkpoint_metric block ('seq2seq' or 'sasrec'): the validation
+    metric that selects the checkpoint (in the seq2seq trainer it also drives early stopping).
 
     metric: 'recall' or 'ndcg' (default 'recall'); k: one of VALIDATION_K_LIST (default 5).
     Returns (metric, k); raises ValueError for other values.
     """
-    block = config.seq2seq.get('checkpoint_metric', None) or {}
+    name = f"{section}.checkpoint_metric"
+    block = config[section].get('checkpoint_metric', None) or {}
     if not isinstance(block, (dict, DictConfig)):
-        raise ValueError(f"seq2seq.checkpoint_metric must be a block with 'metric' and 'k', got {block!r}")
+        raise ValueError(f"{name} must be a block with 'metric' and 'k', got {block!r}")
     metric, k = block.get('metric', 'recall'), block.get('k', 5)
     if metric not in ('recall', 'ndcg'):
-        raise ValueError(f"seq2seq.checkpoint_metric.metric must be 'recall' or 'ndcg', got {metric!r}")
+        raise ValueError(f"{name}.metric must be 'recall' or 'ndcg', got {metric!r}")
     if isinstance(k, bool) or k not in VALIDATION_K_LIST:
-        raise ValueError(f"seq2seq.checkpoint_metric.k must be one of {VALIDATION_K_LIST}, got {k!r}")
+        raise ValueError(f"{name}.k must be one of {VALIDATION_K_LIST}, got {k!r}")
     return metric, k
 
 # defaults of the seq2seq learning-rate schedule keys
@@ -521,7 +523,7 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
         # CHECKPOINTING & EARLY STOPPING based on retrieval metrics
         stop_training = False
         # compute retrieval metrics every eval_epoch_interval epochs and on the last epoch
-        eval_epoch_interval = config.seq2seq.get('eval_epoch_interval', 5)
+        eval_epoch_interval = config.seq2seq.get('eval_epoch_interval', DEFAULT_EVAL_EPOCH_INTERVAL)
         eval_delay_epochs = config.seq2seq.get('eval_delay_epochs', 0)
         if not stop_training and (epoch + 1) > eval_delay_epochs and ((epoch + 1) % eval_epoch_interval == 0 or (epoch + 1) == num_epochs):
             logger.info("Computing retrieval metrics (Beam Search)...")

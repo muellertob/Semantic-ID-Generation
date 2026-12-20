@@ -14,7 +14,8 @@ from data.protocols import check_sasrec_protocol
 from data.sequence import (SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn,
                            sasrec_train_collate_fn)
 from modules.sasrec.model import SASRec, sample_negatives
-from train_seq2seq import VALIDATION_K_LIST
+from train_seq2seq import (DEFAULT_EVAL_EPOCH_INTERVAL, VALIDATION_K_LIST, get_checkpoint_metric,
+                           save_checkpoint)
 from utils.metrics import MetricAccumulator
 from utils.wandb import get_run_name, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
@@ -64,6 +65,8 @@ def run_training(config_path, resume_path=None, overrides=None):
     logging.basicConfig(level=logging.INFO)
 
     check_sasrec_protocol(config)
+    ckpt_metric, ckpt_k = get_checkpoint_metric(config, section='sasrec')  # fails before any data is loaded
+    checkpoint_metric = f"{ckpt_metric}@{ckpt_k}"  # checkpoint key and log name, e.g. 'ndcg@10'
 
     device_str = config.general.get('device', None)
     if device_str is not None:
@@ -82,6 +85,7 @@ def run_training(config_path, resume_path=None, overrides=None):
     batch_size = sc.batch_size
     lr = sc.learning_rate
     num_epochs = sc.num_epochs
+    eval_epoch_interval = sc.get('eval_epoch_interval', DEFAULT_EVAL_EPOCH_INTERVAL)
     num_workers = getattr(sc, 'num_workers', 0)
 
     # weights & biases
@@ -135,18 +139,17 @@ def run_training(config_path, resume_path=None, overrides=None):
 
     # resume
     start_epoch = 0
-    best_recall5 = 0.0
-    patience_counter = 0
-    patience = 15 
+    best_metric = 0.0
 
     if resume_path:
         checkpoint = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
-        best_recall5 = checkpoint.get('best_recall5', 0.0)
-        patience_counter = checkpoint.get('patience_counter', 0)
-        logger.info(f"Resumed from epoch {start_epoch}, best recall@5={best_recall5:.4f}")
+        best_metric = checkpoint.get(checkpoint_metric, 0.0)
+        if checkpoint_metric not in checkpoint:
+            logger.info(f"Checkpoint holds no value for {checkpoint_metric}. Resetting best metric to 0.0.")
+        logger.info(f"Resumed from epoch {start_epoch}, best {checkpoint_metric}={best_metric:.4f}")
 
     k_list = VALIDATION_K_LIST
 
@@ -194,45 +197,27 @@ def run_training(config_path, resume_path=None, overrides=None):
 
         logger.info(f"Epoch {epoch+1}: Train Loss: {avg_loss:.4f} | Eval Loss: {avg_eval_loss:.4f}")
 
-        # compute metrics every 5 epochs
-        if (epoch + 1) % 5 == 0:
+        # every eval_epoch_interval epochs and on the last epoch; a fixed budget, no early stopping
+        if (epoch + 1) % eval_epoch_interval == 0 or (epoch + 1) == num_epochs:
             report = compute_metrics(model, eval_loader, device, k_list)
             metrics = {f'{name}@{k}': report[name][k] for name in ('recall', 'ndcg') for k in k_list}
             log_dict.update(metrics)
+            logger.info(" | ".join(f"{key}={value:.4f}" for key, value in metrics.items()))
 
-            logger.info(f"Recall@5={metrics.get('recall@5', 0):.4f} | NDCG@5={metrics.get('ndcg@5', 0):.4f}")
-
-            # early stopping check
-            current_recall5 = metrics.get('recall@5', 0.0)
-            if current_recall5 > best_recall5:
-                best_recall5 = current_recall5
-                patience_counter = 0
-
+            # keep the best checkpoint; a tie keeps the earlier one
+            current_metric = report[ckpt_metric][ckpt_k]
+            if current_metric > best_metric:
+                best_metric = current_metric
                 if getattr(config.general, 'save_model', True):
                     os.makedirs('models/sasrec', exist_ok=True)
                     save_path = f'models/sasrec/{model_id}_best.pt'
-                    torch.save({
-                        'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                        'epoch': epoch,
-                        'best_recall5': best_recall5,
-                        'patience_counter': patience_counter,
-                        'config': OmegaConf.to_container(config),
-                    }, save_path)
-                    logger.info(f"New best Recall@5 ({current_recall5:.4f})! Model saved to {save_path}")
-            else:
-                patience_counter += 1
-                logger.info(f"No improvement in Recall@5 for {patience_counter} evaluations.")
-                if patience_counter >= patience:
-                    logger.info(f"Early stopping triggered. Recall@5 hasn't improved for {patience} evaluations.")
-                    if use_wandb:
-                        wandb.log(log_dict)
-                    break
+                    save_checkpoint(model, optimizer, None, None, epoch, current_metric, save_path, checkpoint_metric)
+                    logger.info(f"New best {checkpoint_metric} ({current_metric:.4f}), saved to {save_path}")
 
         if use_wandb:
             wandb.log(log_dict)
 
     logger.info("Training Finished.")
-    logger.info(f"Best Recall@5: {best_recall5:.4f}")
+    logger.info(f"Best {checkpoint_metric}: {best_metric:.4f}")
     if use_wandb:
         wandb.finish()
