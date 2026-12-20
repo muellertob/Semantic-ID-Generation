@@ -3,7 +3,7 @@ SASRec testing script.
 
 Evaluates a trained SASRec model on the test split (and, under the global temporal split, on
 the cold test split) with the evaluation of the SID models: same rows, input window, metrics and
-meta JSON layout (test_seq2seq.build_meta).
+meta JSON layout (utils/meta_json.py).
 
 Usage:
     python main.py test-sasrec --config config/config_amazon_sasrec.yaml --model_path models/<id>.pt
@@ -20,15 +20,16 @@ from data.factory import load_sequences
 from data.protocols import check_sasrec_protocol, get_split_config
 from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
 from modules.sasrec.model import SASRec
-from test_seq2seq import TEST_K_LIST, build_test_meta, write_meta_json
 from train_sasrec import compute_metrics
+from utils.meta_json import build_test_meta, write_meta_json
+from utils.metrics import TEST_K_LIST
 from utils.seed import set_seed
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 def evaluate_test_splits(model, sequences, num_items, max_len, protocol, device, batch_size=128):
-    """The meta of test_seq2seq.build_test_meta, for SASRec."""
+    """The meta of build_test_meta, for SASRec."""
     def report(split):
         dataset = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode=split)
         loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,

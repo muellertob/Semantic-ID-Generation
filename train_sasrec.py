@@ -14,9 +14,8 @@ from data.protocols import check_sasrec_protocol
 from data.sequence import (SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn,
                            sasrec_train_collate_fn)
 from modules.sasrec.model import SASRec, sample_negatives
-from train_seq2seq import (DEFAULT_EVAL_EPOCH_INTERVAL, VALIDATION_K_LIST, get_checkpoint_metric,
-                           save_checkpoint)
-from utils.metrics import MetricAccumulator
+from utils.checkpoint import DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint
+from utils.metrics import MetricAccumulator, VALIDATION_K_LIST
 from utils.wandb import get_run_name, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
 

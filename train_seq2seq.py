@@ -3,7 +3,7 @@ import argparse
 import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from omegaconf import OmegaConf, DictConfig
+from omegaconf import OmegaConf
 from tqdm import tqdm
 import wandb
 import os
@@ -17,7 +17,8 @@ from data.semids_checks import check_semids
 from data.sequence import SemanticIDSequenceDataset, collate_fn, collate_fn_with_augmentation, get_max_history_len
 from utils.wandb import wandb_init, get_run_name, log_model_artifact
 from utils.model_id_generation import generate_model_id
-from utils.metrics import MetricAccumulator
+from utils.metrics import MetricAccumulator, VALIDATION_K_LIST
+from utils.checkpoint import DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint
 from utils.seed import set_seed, seed_worker, get_seeded_generator
 
 logging.basicConfig(level=logging.INFO)
@@ -27,39 +28,6 @@ logger = logging.getLogger(__name__)
 if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-
-VALIDATION_K_LIST = [5, 10]  # k values of the validation retrieval metrics; checkpoint_metric must use one of them
-DEFAULT_EVAL_EPOCH_INTERVAL = 5  # epochs between validations, for the seq2seq and SASRec trainers
-
-def save_checkpoint(model, optimizer, scheduler, scaler, epoch, metric_val, path, metric_name="recall@5"):
-    raw_model = getattr(model, '_orig_mod', model)
-    torch.save({
-        'epoch': epoch,
-        'model_state_dict': raw_model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'scheduler_state_dict': scheduler.state_dict() if scheduler else None,
-        'scaler_state_dict': scaler.state_dict() if scaler else None,
-        metric_name: metric_val,
-    }, path)
-
-def get_checkpoint_metric(config, section='seq2seq'):
-    """
-    Reads the optional <section>.checkpoint_metric block ('seq2seq' or 'sasrec'): the validation
-    metric that selects the checkpoint (in the seq2seq trainer it also drives early stopping).
-
-    metric: 'recall' or 'ndcg' (default 'recall'); k: one of VALIDATION_K_LIST (default 5).
-    Returns (metric, k); raises ValueError for other values.
-    """
-    name = f"{section}.checkpoint_metric"
-    block = config[section].get('checkpoint_metric', None) or {}
-    if not isinstance(block, (dict, DictConfig)):
-        raise ValueError(f"{name} must be a block with 'metric' and 'k', got {block!r}")
-    metric, k = block.get('metric', 'recall'), block.get('k', 5)
-    if metric not in ('recall', 'ndcg'):
-        raise ValueError(f"{name}.metric must be 'recall' or 'ndcg', got {metric!r}")
-    if isinstance(k, bool) or k not in VALIDATION_K_LIST:
-        raise ValueError(f"{name}.k must be one of {VALIDATION_K_LIST}, got {k!r}")
-    return metric, k
 
 # defaults of the seq2seq learning-rate schedule keys
 DEFAULT_USE_LR_SCHEDULER = False

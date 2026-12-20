@@ -24,6 +24,7 @@ import train_quantizer
 import train_rqkmeans
 import train_seq2seq
 from search.config_io import write_resolved_config
+from utils.checkpoint import get_checkpoint_metric
 
 # each stage config is merged from disjoint parts of this folder
 SEARCH_CONFIGS = Path(__file__).resolve().parent.parent / "config" / "search"
@@ -68,7 +69,7 @@ def _run_stages(spec: TrialSpec, folder: Path, trial) -> float:
     if spec.semids_from is None:
         quantizer(spec, folder)
     config = recommender_config(spec, folder)
-    name, k = train_seq2seq.get_checkpoint_metric(OmegaConf.load(config))
+    name, k = get_checkpoint_metric(OmegaConf.load(config))
     metric = f"{name}@{k}"
     best = []  # the trainer's best checkpoint value after each validation
 

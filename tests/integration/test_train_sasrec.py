@@ -4,6 +4,9 @@ keeps the checkpoint with the best validation metric, and compute_metrics ranks 
 last position through MetricAccumulator.
 """
 import math
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,8 +17,10 @@ import train_sasrec
 from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
 from modules.sasrec.model import SASRec
 from train_sasrec import compute_metrics
-from train_seq2seq import save_checkpoint
+from utils.checkpoint import save_checkpoint
 from utils.metrics import MetricAccumulator
+
+REPO = Path(__file__).resolve().parents[2]  # repository root, where the scripts live
 
 
 # one user with history raw [0] and target raw 1 (the sampler's only sub-sequence), one eval row
@@ -187,3 +192,10 @@ def test_candidates_are_all_items_as_raw_ids():
         _metrics(_scores(last=[9, .1, .2, .3, .4, .5, .6]))
     predictions = update.call_args.args[1]
     assert predictions.tolist() == [[[5], [4], [3], [2], [1]]]
+
+
+def test_train_sasrec_does_not_load_the_seq2seq_scripts():
+    # importing a SID script runs its module setup (logging, TF32, T5); SASRec shares only utils/
+    code = "import sys, train_sasrec; print(sorted(m for m in ('train_seq2seq', 'test_seq2seq') if m in sys.modules))"
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"

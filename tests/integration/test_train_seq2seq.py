@@ -393,55 +393,6 @@ def _write_resume_checkpoint(path, model_state_dict, metric_key, metric_value):
 
 class TestCheckpointMetric:
 
-    def test_save_checkpoint_stores_metric_under_its_name(self, tmp_path):
-        """save_checkpoint stores the metric only under its own key (e.g. 'ndcg@10')."""
-        from train_seq2seq import save_checkpoint
-        model = torch.nn.Linear(2, 2)
-        optimizer = torch.optim.Adam(model.parameters())
-        path = str(tmp_path / "ckpt.pt")
-        save_checkpoint(model, optimizer, None, None, 3, 0.25, path, "ndcg@10")
-        ckpt = torch.load(path, weights_only=False)
-        assert ckpt["ndcg@10"] == 0.25
-        assert ckpt["epoch"] == 3
-        assert "metric_name" not in ckpt
-        assert "metric_value" not in ckpt
-
-    @pytest.mark.parametrize("block, expected", [
-        (None, ("recall", 5)),
-        ({"metric": "ndcg", "k": 10}, ("ndcg", 10)),
-        ({"k": 10}, ("recall", 10)),
-        ({"metric": "ndcg"}, ("ndcg", 5)),
-    ])
-    def test_get_checkpoint_metric(self, block, expected):
-        from train_seq2seq import get_checkpoint_metric
-        seq2seq = {} if block is None else {"checkpoint_metric": block}
-        assert get_checkpoint_metric(OmegaConf.create({"seq2seq": seq2seq})) == expected
-
-    @pytest.mark.parametrize("block, expected", [
-        (None, ("recall", 5)),
-        ({"metric": "ndcg", "k": 10}, ("ndcg", 10)),
-    ])
-    def test_get_checkpoint_metric_reads_the_given_section(self, block, expected):
-        # a seq2seq block that differs from the sasrec one shows which section is read
-        from train_seq2seq import get_checkpoint_metric
-        sasrec = {} if block is None else {"checkpoint_metric": block}
-        config = OmegaConf.create({"seq2seq": {"checkpoint_metric": {"metric": "recall", "k": 10}},
-                                   "sasrec": sasrec})
-        assert get_checkpoint_metric(config, section="sasrec") == expected
-
-    @pytest.mark.parametrize("bad, message", [
-        ({"metric": "mrr", "k": 5}, "metric must be"),
-        ({"metric": "NDCG", "k": 10}, "metric must be"),
-        ({"metric": "ndcg", "k": 20}, "k must be"),
-        ({"metric": "ndcg", "k": "10"}, "k must be"),
-        ({"metric": "recall", "k": True}, "k must be"),
-        ("ndcg@10", "must be a block"),
-    ])
-    def test_get_checkpoint_metric_rejects_invalid(self, bad, message):
-        from train_seq2seq import get_checkpoint_metric
-        with pytest.raises(ValueError, match=message):
-            get_checkpoint_metric(OmegaConf.create({"seq2seq": {"checkpoint_metric": bad}}))
-
     @patch("train_seq2seq.compute_metrics")
     @patch("train_seq2seq.load_sequences")
     @patch("train_seq2seq.TigerSeq2Seq")

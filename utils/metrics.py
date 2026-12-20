@@ -1,6 +1,9 @@
 import torch
 import numpy as np
 
+VALIDATION_K_LIST = [5, 10]  # k values of the validation retrieval metrics; checkpoint_metric must use one of them
+TEST_K_LIST = [5, 10, 20]  # k values of the test metrics, for every model
+
 class MetricAccumulator:
     """
     Accumulates retrieval metrics over batches; compute() returns averages over all rows.

@@ -1,14 +1,19 @@
 """
 Integration tests for test_sasrec.py: the test splits are evaluated with the SID models' metrics
-and written in the meta layout of test_seq2seq.build_meta.
+and written in the meta layout of utils/meta_json.py.
 """
 import math
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from test_sasrec import evaluate_test_splits
+
+REPO = Path(__file__).resolve().parents[2]  # repository root, where the scripts live
 
 NUM_ITEMS = 24  # >= 20, the largest test k
 
@@ -73,3 +78,10 @@ def test_empty_cold_split_gives_counts_only():
     model = MagicMock(side_effect=[_scores([(1, 1), (2, 6), (4, 1)])])
     meta = evaluate_test_splits(model, _sequences(EMPTY_COLD), NUM_ITEMS, 4, "gts", torch.device("cpu"))
     assert meta["cold"] == {"counts": {"num_users": 0, "num_rows": 0}}
+
+
+def test_test_sasrec_does_not_load_the_seq2seq_scripts():
+    # importing a SID script runs its module setup (logging, TF32, T5); SASRec shares only utils/
+    code = "import sys, test_sasrec; print(sorted(m for m in ('train_seq2seq', 'test_seq2seq') if m in sys.modules))"
+    out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"
