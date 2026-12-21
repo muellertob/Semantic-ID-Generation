@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
 
 import train_sasrec
 from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
@@ -137,6 +138,19 @@ def test_training_uses_the_window_of_the_sasrec_section(tmp_path):
 
     model, item_seq, _, _ = compute_loss.call_args_list[0].args
     assert (item_seq.shape[1], model.position_embedding.num_embeddings) == (2, 2)
+
+
+@pytest.mark.parametrize("num_workers, persistent", [(2, True), (0, False)])
+def test_loaders_keep_their_workers_between_epochs(tmp_path, num_workers, persistent):
+    # with workers, both loaders keep them for the whole run (PyTorch allows it only with workers);
+    # the loaders are built with 0 workers here, so the test starts no processes
+    def built_without_processes(*args, **kwargs):
+        return DataLoader(*args, **{**kwargs, "num_workers": 0, "persistent_workers": False})
+
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
+         patch("train_sasrec.DataLoader", side_effect=built_without_processes) as loader:
+        train_sasrec.run_training(_config_path(tmp_path, num_workers=num_workers))
+    assert [call.kwargs["persistent_workers"] for call in loader.call_args_list] == [persistent, persistent]
 
 
 @pytest.mark.parametrize("dataset", ["toys", "music4all_onion"])
