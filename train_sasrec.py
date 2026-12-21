@@ -116,7 +116,7 @@ def run_training(config_path, resume_path=None, overrides=None):
     train_ds = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode='train')
     eval_ds = SemanticIDSequenceDataset(sequences, identity_ids(num_items), mode='eval')
     g = get_seeded_generator(seed)
-    persistent_workers = num_workers > 0  # keep the workers between epochs, as Stage 2
+    persistent_workers = num_workers > 0
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
         collate_fn=partial(sasrec_train_collate_fn, max_len=max_seq_len), num_workers=num_workers,
