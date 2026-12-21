@@ -6,13 +6,16 @@ TestMaskedMeanPool          — tests for the extracted _masked_mean_pool helper
 TestEncodeTextEmbeddings    — tests for encode_text_embeddings with mocked
                               AutoTokenizer / T5EncoderModel so no real model
                               download is required.
+encode_with_sentence_transformer — module functions at the end, with SentenceTransformer patched.
 """
 import pytest
 import torch
 import polars as pl
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, Mock, call
+from sentence_transformers.sentence_transformer.modules import Normalize, Pooling, Transformer
 
-from data.preprocessing import sequence_df_to_tensor_dict, _masked_mean_pool, encode_text_embeddings
+from data.preprocessing import (sequence_df_to_tensor_dict, _masked_mean_pool, encode_text_embeddings,
+                                encode_with_sentence_transformer)
 
 
 # ---------------------------------------------------------------------------
@@ -306,3 +309,37 @@ def test_real_model_norms_are_not_unit():
         f"Embeddings appear unit-normalised (norms={norms.tolist()}). "
         "The 3_Normalize step must be bypassed."
     )
+
+
+# ---------------------------------------------------------------------------
+# encode_with_sentence_transformer
+# ---------------------------------------------------------------------------
+
+def _loaded(modules):
+    """A loaded model whose iteration yields the given modules."""
+    model = MagicMock()
+    model.__iter__.return_value = iter(modules)
+    return model
+
+
+def test_encodes_with_the_pinned_revision_and_without_the_normalize_module():
+    # the stored vectors keep their length; Normalize would scale every row to 1
+    transformer, pooling = Mock(spec=Transformer), Pooling(4, pooling_mode="lasttoken")
+    encoder = Mock()
+    encoder.encode.return_value = torch.tensor([[1.5, 2.0], [3.0, 4.5]], dtype=torch.float64)
+    with patch("data.preprocessing.SentenceTransformer",
+               side_effect=[_loaded([transformer, pooling, Normalize()]), encoder]) as st:
+        result = encode_with_sentence_transformer(("a", "b"), "org/model", "abc123")
+    assert st.call_args_list == [call("org/model", revision="abc123", model_kwargs={"dtype": torch.float32}),
+                                 call(modules=[transformer, pooling])]
+    assert encoder.encode.call_args == call(["a", "b"], batch_size=32, convert_to_tensor=True)
+    assert result.dtype == torch.float32 and result.device == torch.device("cpu")
+    assert torch.equal(result, torch.tensor([[1.5, 2.0], [3.0, 4.5]]))
+
+
+def test_another_module_pipeline_raises():
+    # a new revision without Normalize must not be stored as if it had one
+    pipeline = [Mock(spec=Transformer), Pooling(4, pooling_mode="lasttoken")]
+    with patch("data.preprocessing.SentenceTransformer", side_effect=[_loaded(pipeline)]):
+        with pytest.raises(ValueError, match=r"got \['Mock', 'Pooling \(lasttoken\)'\]"):
+            encode_with_sentence_transformer(["a"], "org/model", "abc123")

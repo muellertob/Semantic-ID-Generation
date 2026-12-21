@@ -8,8 +8,11 @@ from sentence_transformers import SentenceTransformer
 
 from data.amazon_data import AmazonReviews
 from data.amazon_interactions import read_amazon_interactions
+from data.kuairec_features import read_kuairec_texts
+from data.kuairec_interactions import read_kuairec_interactions
 from data.onion_features import read_onion_features
 from data.onion_interactions import read_onion_interactions
+from data.preprocessing import encode_with_sentence_transformer
 from data.split_cache import check_meta, load_or_build_split, save_atomic
 
 AMAZON_ROOT = "dataset/amazon"
@@ -25,6 +28,17 @@ ONION_SUBSET = {"start": "2019-08-01 00:00:00", "end": "2019-09-30 23:59:59", "k
                 "features": "id_maest.tsv.bz2"}
 # increase when the reader rules or the stored layout change
 ONION_FORMAT_VERSION = 1
+
+KUAIREC_ROOT = "dataset/kuairec"
+KUAIREC_PROCESSED_DIR = f"{KUAIREC_ROOT}/processed"
+# The thesis subset of KuaiRec 2.0 (big matrix): the views of 1 to 10 August 2020 in Beijing
+# time (both bounds inclusive) with watch ratio at least 1, the 5-core on distinct (user, video)
+# pairs, and Qwen3-Embedding-0.6B vectors of the item texts at a fixed model revision.
+KUAIREC_SUBSET = {"start": "2020-08-01 00:00:00", "end": "2020-08-10 23:59:59", "min_watch_ratio": 1.0,
+                  "k": 5, "encoder": "Qwen/Qwen3-Embedding-0.6B",
+                  "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"}
+# increase when the reader rules, the item text, the encoding or the stored layout change
+KUAIREC_FORMAT_VERSION = 1
 
 
 def _load_amazon_data(category):
@@ -159,6 +173,51 @@ def onion_data_path(subset):
     return f"{ONION_PROCESSED_DIR}/data_onion_{_onion_tag(subset)}_{feature}.pt"
 
 
+def _load_data_file(path, meta, build):
+    """
+    The data file at path: loaded if it exists (a meta other than the given one raises a
+    ValueError), else built by build() (a dict without the meta), stored with the meta and
+    returned.
+    """
+    if os.path.exists(path):
+        data = torch.load(path, weights_only=False)
+        check_meta(data, meta, path)
+        return data
+    data = {**build(), "meta": meta}
+    save_atomic(data, path)
+    return data
+
+
+def _sequences_md5(sequences):
+    return hashlib.md5(repr(sequences).encode()).hexdigest()
+
+
+def _require_gts(split_config, dataset_label):
+    """Raise a ValueError unless the protocol is the global temporal split; called before any data is built."""
+    if split_config.protocol != 'gts':
+        raise ValueError(f"{dataset_label} supports only the global temporal split ('gts'), "
+                         f"got {split_config.protocol!r}")
+
+
+def _gts_split(data, name, processed_dir, split_config):
+    """
+    The cached global temporal split of a data file with 'sequences', 'sequences_md5' and
+    num_items = len(data['x']). The split file name carries the md5 of the sequences, so changed
+    sequences never reuse an old split: their item count and item ids, the only inputs the
+    split meta checks, can stay the same.
+    """
+    num_items = len(data['x'])
+    return load_or_build_split(
+        name=f"{name}_{data['sequences_md5'][:8]}",
+        split_config=split_config,
+        processed_dir=processed_dir,
+        read_sequences=lambda: data['sequences'],
+        # the model item id of an item is its row in data['x'], without a permutation
+        id_permutation=torch.arange(num_items),
+        num_items=num_items,
+    )
+
+
 def _load_onion_data(subset):
     """
     The data file of a Music4All-Onion subset: track ids, sequences (data/onion_interactions.py),
@@ -166,47 +225,24 @@ def _load_onion_data(subset):
     a meta. Built from the raw files on first use. A file whose meta differs from the
     current format version or subset raises a ValueError.
     """
-    path = onion_data_path(subset)
-    meta = {"format_version": ONION_FORMAT_VERSION, **subset}
-    if os.path.exists(path):
-        data = torch.load(path, weights_only=False)
-        check_meta(data, meta, path)
-        return data
-
-    raw = f"{ONION_ROOT}/raw"
-    sequences, track_ids = read_onion_interactions(
-        f"{raw}/{ONION_EVENTS}", subset['start'], subset['end'], subset['k'])
-    data = {
-        "track_ids": track_ids,
-        "sequences": sequences,
-        "x": read_onion_features(f"{raw}/{subset['features']}", track_ids),
-        "sequences_md5": hashlib.md5(repr(sequences).encode()).hexdigest(),
-        "meta": meta,
-    }
-    save_atomic(data, path)
-    return data
+    def build():
+        raw = f"{ONION_ROOT}/raw"
+        sequences, track_ids = read_onion_interactions(
+            f"{raw}/{ONION_EVENTS}", subset['start'], subset['end'], subset['k'])
+        return {
+            "track_ids": track_ids,
+            "sequences": sequences,
+            "x": read_onion_features(f"{raw}/{subset['features']}", track_ids),
+            "sequences_md5": _sequences_md5(sequences),
+        }
+    return _load_data_file(onion_data_path(subset), {"format_version": ONION_FORMAT_VERSION, **subset}, build)
 
 
 def _load_onion_data_and_split(split_config, subset):
-    """
-    The data file and the cached split of a Music4All-Onion subset. The split file name
-    carries the md5 of the sequences, so changed sequences never reuse an old split: their
-    item count and item ids, the only inputs the split meta checks, can stay the same.
-    """
-    if split_config.protocol != 'gts':
-        raise ValueError(f"Music4All-Onion supports only the global temporal split ('gts'), "
-                         f"got {split_config.protocol!r}")
+    """The data file and the cached split of a Music4All-Onion subset."""
+    _require_gts(split_config, "Music4All-Onion")
     data = _load_onion_data(subset)
-    num_items = len(data['track_ids'])
-    split = load_or_build_split(
-        name=f"onion_{_onion_tag(subset)}_{data['sequences_md5'][:8]}",
-        split_config=split_config,
-        processed_dir=ONION_PROCESSED_DIR,
-        read_sequences=lambda: data['sequences'],
-        # the model item id of a track is its position in track_ids, without a permutation
-        id_permutation=torch.arange(num_items),
-        num_items=num_items,
-    )
+    split = _gts_split(data, f"onion_{_onion_tag(subset)}", ONION_PROCESSED_DIR, split_config)
     return data, split
 
 
@@ -231,6 +267,70 @@ def load_onion_sequences(split_config, subset=ONION_SUBSET):
     same return value as load_amazon_sequences.
     """
     return split_sequences(load_onion_split(split_config, subset))
+
+
+def _kuairec_tag(subset):
+    """<start date>_<end date>_wr<min watch ratio>_k<k>: the part of the file names that fixes the events."""
+    return f"{subset['start'][:10]}_{subset['end'][:10]}_wr{subset['min_watch_ratio']}_k{subset['k']}"
+
+
+def kuairec_data_path(subset):
+    """data_kuairec_<event tag>_<encoder name, lower case>.pt in the KuaiRec processed folder."""
+    encoder = subset['encoder'].split("/")[-1].lower()
+    return f"{KUAIREC_PROCESSED_DIR}/data_kuairec_{_kuairec_tag(subset)}_{encoder}.pt"
+
+
+def _load_kuairec_data(subset):
+    """
+    The data file of a KuaiRec subset: video ids, sequences (data/kuairec_interactions.py), item
+    texts in video id order (data/kuairec_features.py), their embeddings by the subset's encoder
+    and revision, the md5 of the sequences and a meta. Built from the raw files on first use.
+    A file whose meta differs from the current format version or subset raises a ValueError.
+    """
+    def build():
+        raw = f"{KUAIREC_ROOT}/raw"
+        sequences, video_ids = read_kuairec_interactions(
+            f"{raw}/big_matrix.csv", subset['start'], subset['end'], subset['min_watch_ratio'], subset['k'])
+        texts = read_kuairec_texts(f"{raw}/kuairec_caption_category.csv", video_ids)
+        return {
+            "video_ids": video_ids,
+            "sequences": sequences,
+            "texts": texts,
+            "x": encode_with_sentence_transformer(texts, subset['encoder'], subset['revision']),
+            "sequences_md5": _sequences_md5(sequences),
+        }
+    return _load_data_file(kuairec_data_path(subset), {"format_version": KUAIREC_FORMAT_VERSION, **subset}, build)
+
+
+def _load_kuairec_data_and_split(split_config, subset):
+    """The data file and the cached split of a KuaiRec subset."""
+    _require_gts(split_config, "KuaiRec")
+    data = _load_kuairec_data(subset)
+    split = _gts_split(data, f"kuairec_{_kuairec_tag(subset)}", KUAIREC_PROCESSED_DIR, split_config)
+    return data, split
+
+
+def load_kuairec_split(split_config, subset=KUAIREC_SUBSET):
+    """The Stage-2 split of a KuaiRec subset, built on first use and cached."""
+    return _load_kuairec_data_and_split(split_config, subset)[1]
+
+
+def load_kuairec(split_config, input_normalization, split='train', subset=KUAIREC_SUBSET):
+    """
+    The item embeddings of a KuaiRec subset: 'train' are the Stage-1 (warm) items of the
+    global temporal split, 'test' the others, 'all' every item.
+    input_normalization: see normalize_items; its statistics come from the 'train' items.
+    """
+    data, gts_split = _load_kuairec_data_and_split(split_config, subset)
+    return select_items(data['x'], gts_split['stage1_items'], input_normalization, split)
+
+
+def load_kuairec_sequences(split_config, subset=KUAIREC_SUBSET):
+    """
+    The user history rows of a KuaiRec subset under the global temporal split; same return
+    value as load_amazon_sequences.
+    """
+    return split_sequences(load_kuairec_split(split_config, subset))
 
 def load_movie_lens(category='1M', dimension="user", train=True, raw=True):
     # Build the file path

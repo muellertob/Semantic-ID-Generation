@@ -3,6 +3,8 @@ Shared preprocessing utilities used across dataset classes.
 """
 import torch
 import polars as pl
+from sentence_transformers import SentenceTransformer
+from sentence_transformers.sentence_transformer.modules import Normalize, Pooling, Transformer
 from transformers import AutoTokenizer, T5EncoderModel
 from tqdm import tqdm
 from typing import List
@@ -54,6 +56,35 @@ def encode_text_embeddings(text_feat) -> torch.Tensor:
             all_embeddings.append(embeddings.cpu())
 
     return torch.cat(all_embeddings, dim=0)
+
+
+def encode_with_sentence_transformer(texts, model_name, revision):
+    """
+    Last-token embeddings of texts from a sentence-transformers model, before its Normalize module.
+
+    The model at the given revision must be Transformer -> Pooling (last token) -> Normalize;
+    Normalize is dropped so the stored vectors keep their length; normalization is left to the
+    configured input normalization (data.input_normalization, model.normalize_inputs). Weights
+    are loaded as float32 and no prompt is added (the model's document prompt is empty).
+
+    Returns:
+        (len(texts), d) float32 tensor on the CPU; row i is text i.
+
+    Raises:
+        ValueError: if the model has another module pipeline.
+    """
+    loaded = SentenceTransformer(model_name, revision=revision, model_kwargs={"dtype": torch.float32})
+    modules = list(loaded)
+    expected = (len(modules) == 3 and isinstance(modules[0], Transformer)
+                and isinstance(modules[1], Pooling) and modules[1].get_config_dict()["pooling_mode"] == "lasttoken"
+                and isinstance(modules[2], Normalize))
+    if not expected:
+        got = [f"Pooling ({m.get_config_dict()['pooling_mode']})" if isinstance(m, Pooling) else type(m).__name__
+               for m in modules]
+        raise ValueError(f"{model_name}@{revision}: expected Transformer -> Pooling (last token) -> Normalize, "
+                         f"got {got}")
+    model = SentenceTransformer(modules=modules[:2])
+    return model.encode(list(texts), batch_size=32, convert_to_tensor=True).float().cpu()
 
 
 def sequence_df_to_tensor_dict(df: pl.DataFrame, seq_cols: List[str]) -> dict:
