@@ -5,7 +5,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from utils.checkpoint import get_checkpoint_metric, save_checkpoint
+from utils.checkpoint import (get_checkpoint_metric, save_checkpoint, stop_requested, validation_record,
+                              write_train_meta)
 
 
 def test_save_checkpoint_stores_metric_under_its_name(tmp_path):
@@ -55,3 +56,21 @@ def test_get_checkpoint_metric_reads_the_given_section(block, expected):
 def test_get_checkpoint_metric_rejects_invalid(bad, message):
     with pytest.raises(ValueError, match=message):
         get_checkpoint_metric(OmegaConf.create({"seq2seq": {"checkpoint_metric": bad}}))
+
+
+def test_validation_record_holds_plain_floats_and_the_best_value():
+    # tensor values become floats, so the driver can write the record to JSON
+    record = validation_record(5, 50, {5: torch.tensor(0.25)}, {5: torch.tensor(0.125)}, "ndcg@5", torch.tensor(0.5))
+    assert record == {"epoch": 5, "global_step": 50, "recall@5": 0.25, "ndcg@5": 0.125, "best_ndcg@5": 0.5}
+    assert [type(v) for v in record.values()] == [int, int, float, float, float]
+
+
+def test_stop_requested_rejects_a_non_bool_answer():
+    # a forgotten return (None) must not count as "continue"
+    with pytest.raises(TypeError, match="on_validation must return a bool, got NoneType"):
+        stop_requested(lambda record: None, {})
+
+
+def test_write_train_meta_writes_nothing_without_meta_json(tmp_path):
+    write_train_meta(OmegaConf.create({"general": {}}), "run", str(tmp_path))
+    assert list(tmp_path.iterdir()) == []

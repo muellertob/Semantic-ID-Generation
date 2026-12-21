@@ -7,7 +7,6 @@ from omegaconf import OmegaConf
 from tqdm import tqdm
 import wandb
 import os
-import json
 from functools import partial
 import uuid
 
@@ -18,7 +17,8 @@ from data.sequence import SemanticIDSequenceDataset, collate_fn, collate_fn_with
 from utils.wandb import wandb_init, get_run_name, log_model_artifact
 from utils.model_id_generation import generate_model_id
 from utils.metrics import MetricAccumulator, VALIDATION_K_LIST
-from utils.checkpoint import DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint
+from utils.checkpoint import (DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint, stop_requested,
+                              validation_record, write_train_meta)
 from utils.seed import set_seed, seed_worker, get_seeded_generator
 
 logging.basicConfig(level=logging.INFO)
@@ -151,10 +151,9 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
     """
     Orchestrate TIGER Seq2Seq training.
 
-    on_validation: optional callable, called once per validation after the checkpoint decision with
-        {"epoch": completed epochs, "global_step": optimizer steps so far, "recall@k" / "ndcg@k": the
-        validation metrics, "best_<checkpoint metric>": best value so far}. It must return a bool;
-        True ends training right after this validation (the best checkpoint is already saved).
+    on_validation: optional callable, called once per validation after the checkpoint decision with the
+        record of utils/checkpoint.py validation_record. It must return a bool; True ends training right
+        after this validation (the best checkpoint is already saved).
     """
     config = OmegaConf.load(config_path)
     OmegaConf.set_struct(config, False)
@@ -526,14 +525,8 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
                     stop_training = True
 
             if on_validation is not None:
-                record = {"epoch": epoch + 1, "global_step": global_step}
-                record.update({f"recall@{k}": float(v) for k, v in avg_recall.items()})
-                record.update({f"ndcg@{k}": float(v) for k, v in avg_ndcg.items()})
-                record[f"best_{checkpoint_metric}"] = float(best_metric)
-                stop_requested = on_validation(record)
-                if not isinstance(stop_requested, bool):
-                    raise TypeError(f"on_validation must return a bool, got {type(stop_requested).__name__}")
-                if stop_requested:
+                record = validation_record(epoch + 1, global_step, avg_recall, avg_ndcg, checkpoint_metric, best_metric)
+                if stop_requested(on_validation, record):
                     logger.info(f"Stop requested by on_validation at epoch {epoch + 1} (step {global_step}).")
                     stop_training = True
 
@@ -553,15 +546,7 @@ def run_training(config_path, semantic_ids_path, resume_path=None, warmup_steps_
 
     logger.info("Training Finished.")
     
-    # write metadata JSON if path provided
-    if config.general.get('meta_json', None):
-        meta_json_path = config.general.meta_json
-        os.makedirs(os.path.dirname(meta_json_path), exist_ok=True)
-        with open(meta_json_path, 'w') as f:
-            json.dump({
-                "recommender_run_name": recommender_run_name,
-                "best_model_path": os.path.join(recommender_model_dir, f"{recommender_run_name}_best.pt")
-            }, f)
+    write_train_meta(config, recommender_run_name, recommender_model_dir)
 
     if config.general.get('use_wandb', False):
         wandb.finish()

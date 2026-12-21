@@ -13,7 +13,8 @@ from data.factory import load_sequences
 from data.sequence import (SemanticIDSequenceDataset, get_max_history_len, identity_ids,
                            sasrec_eval_collate_fn, sasrec_train_collate_fn)
 from modules.sasrec.model import SASRec, sample_negatives
-from utils.checkpoint import DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint
+from utils.checkpoint import (DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint, stop_requested,
+                              validation_record, write_train_meta)
 from utils.metrics import MetricAccumulator, VALIDATION_K_LIST
 from utils.wandb import get_run_name, wandb_init, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
@@ -55,13 +56,15 @@ def compute_metrics(model, dataloader, device, k_list):
     return accumulator.compute()
 
 
-def run_training(config_path, resume_path=None, overrides=None):
+def run_training(config_path, resume_path=None, overrides=None, on_validation=None):
     """
     Main SASRec training loop.
 
     Args:
         config_path: path to YAML config file
         resume_path: optional path to checkpoint for resuming
+        on_validation: optional callable with the seq2seq trainer's contract (utils/checkpoint.py
+            validation_record): called once per validation after the checkpoint decision; True ends training
     """
     config = OmegaConf.load(config_path)
     if overrides:
@@ -104,8 +107,11 @@ def run_training(config_path, resume_path=None, overrides=None):
         wandb_init(config, project=config.general.get('wandb_project_sasrec', 'sasrec-benchmark'),
                    job_type="sasrec-train")
 
+    # general.run_name and general.recommender_model_dir are set by the search driver
+    model_dir = config.general.get('recommender_model_dir', os.path.join('models', 'sasrec'))
     # datasets without a category (Onion) are named by the dataset
-    model_id = get_run_name(fallback=f"sasrec-{config.data.get('category', config.data.dataset)}")
+    model_id = config.general.get('run_name', None) or \
+        get_run_name(fallback=f"sasrec-{config.data.get('category', config.data.dataset)}")
     logger.info(f"SASRec run name: {model_id}")
 
     # data
@@ -148,12 +154,14 @@ def run_training(config_path, resume_path=None, overrides=None):
     # resume
     start_epoch = 0
     best_metric = 0.0
+    global_step = 0  # optimizer steps so far
 
     if resume_path:
         checkpoint = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         start_epoch = checkpoint['epoch'] + 1
+        global_step = start_epoch * len(train_loader)
         best_metric = checkpoint.get(checkpoint_metric, 0.0)
         if checkpoint_metric not in checkpoint:
             logger.info(f"Checkpoint holds no value for {checkpoint_metric}. Resetting best metric to 0.0.")
@@ -170,6 +178,7 @@ def run_training(config_path, resume_path=None, overrides=None):
         return sample_negatives(batch['pos_seq'], num_items, seen, generator).to(device)
 
     # training loop
+    stop = False  # set by on_validation
     for epoch in range(start_epoch, num_epochs):
         model.train()
         total_loss = 0.0
@@ -187,6 +196,7 @@ def run_training(config_path, resume_path=None, overrides=None):
             loss = model.compute_loss(item_seq, pos_items, neg_items)
             loss.backward()
             optimizer.step()
+            global_step += 1
 
             total_loss += loss.item()
             num_batches += 1
@@ -225,15 +235,24 @@ def run_training(config_path, resume_path=None, overrides=None):
             if current_metric > best_metric:
                 best_metric = current_metric
                 if getattr(config.general, 'save_model', True):
-                    os.makedirs('models/sasrec', exist_ok=True)
-                    save_path = f'models/sasrec/{model_id}_best.pt'
+                    os.makedirs(model_dir, exist_ok=True)
+                    save_path = os.path.join(model_dir, f'{model_id}_best.pt')
                     save_checkpoint(model, optimizer, None, None, epoch, current_metric, save_path, checkpoint_metric)
                     logger.info(f"New best {checkpoint_metric} ({current_metric:.4f}), saved to {save_path}")
 
+            if on_validation is not None:
+                record = validation_record(epoch + 1, global_step, report['recall'], report['ndcg'],
+                                           checkpoint_metric, best_metric)
+                stop = stop_requested(on_validation, record)
+
         if use_wandb:
             wandb.log(log_dict)
+        if stop:
+            logger.info(f"Stop requested by on_validation at epoch {epoch + 1} (step {global_step}).")
+            break
 
     logger.info("Training Finished.")
     logger.info(f"Best {checkpoint_metric}: {best_metric:.4f}")
+    write_train_meta(config, model_id, model_dir)
     if use_wandb:
         wandb.finish()

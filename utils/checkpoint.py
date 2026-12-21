@@ -1,7 +1,11 @@
 """
 Checkpoint selection shared by the seq2seq and SASRec trainers: the validation metric that picks
-the checkpoint, how often validation runs, and how a checkpoint is saved.
+the checkpoint, how often validation runs, how a checkpoint is saved, and what the search driver
+receives (the on_validation record and the training meta).
 """
+import json
+import os
+
 import torch
 from omegaconf import DictConfig
 
@@ -39,3 +43,35 @@ def get_checkpoint_metric(config, section='seq2seq'):
     if isinstance(k, bool) or k not in VALIDATION_K_LIST:
         raise ValueError(f"{name}.k must be one of {VALIDATION_K_LIST}, got {k!r}")
     return metric, k
+
+
+def validation_record(epoch, global_step, recall, ndcg, checkpoint_metric, best_value):
+    """
+    Record of one validation for an on_validation callback: {"epoch": completed epochs,
+    "global_step": optimizer steps so far, "recall@k" / "ndcg@k": the validation metrics,
+    "best_<checkpoint metric>": best value so far}; plain floats, so it survives JSON.
+    """
+    record = {"epoch": epoch, "global_step": global_step}
+    record.update({f"recall@{k}": float(v) for k, v in recall.items()})
+    record.update({f"ndcg@{k}": float(v) for k, v in ndcg.items()})
+    record[f"best_{checkpoint_metric}"] = float(best_value)
+    return record
+
+
+def stop_requested(on_validation, record):
+    """Passes the record to the callback; True ends training. A non-bool answer raises TypeError."""
+    answer = on_validation(record)
+    if not isinstance(answer, bool):
+        raise TypeError(f"on_validation must return a bool, got {type(answer).__name__}")
+    return answer
+
+
+def write_train_meta(config, run_name, model_dir):
+    """Writes {recommender_run_name, best_model_path} to general.meta_json, if set (read by the search driver)."""
+    path = config.general.get('meta_json', None)
+    if not path:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump({"recommender_run_name": run_name,
+                   "best_model_path": os.path.join(model_dir, f"{run_name}_best.pt")}, f)

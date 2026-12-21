@@ -3,6 +3,7 @@ Integration tests for train_sasrec.py: the training loop trains on the sub-seque
 keeps the checkpoint with the best validation metric, and compute_metrics ranks all items at the
 last position through MetricAccumulator.
 """
+import json
 import math
 import subprocess
 import sys
@@ -34,11 +35,11 @@ SASREC = {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0, "max
           "learning_rate": 0.001, "batch_size": 8, "num_epochs": 1}
 
 
-def _config_path(tmp_path, save_model=False, data=None, **sasrec):
+def _config_path(tmp_path, save_model=False, data=None, general=None, **sasrec):
     config = {
         "sasrec": {**SASREC, **sasrec},
         "data": data or {"dataset": "amazon", "category": "toys"},
-        "general": {"seed": 1, "use_wandb": False, "save_model": save_model, "device": "cpu"},
+        "general": {"seed": 1, "use_wandb": False, "save_model": save_model, "device": "cpu", **(general or {})},
     }
     path = str(tmp_path / "sasrec.yaml")
     OmegaConf.save(OmegaConf.create(config), path)
@@ -295,6 +296,90 @@ def test_candidates_are_all_items_as_raw_ids():
         _metrics(_scores(last=[9, .1, .2, .3, .4, .5, .6]))
     predictions = update.call_args.args[1]
     assert predictions.tolist() == [[[5], [4], [3], [2], [1]]]
+
+
+# ---- search driver interface: on_validation, checkpoint folder and name, training meta ---------
+# 10 epochs, validation every 5; the fixture has one training row, so one optimizer step per epoch;
+# recall@5 0.1, recall@10 0.5 and ndcg@5 0.1 in every report (_report's defaults):
+#
+# validation | epoch | global_step | ndcg@10 | best_ndcg@10 | checkpoint saved
+#     1      |   5   |      5      |   0.1   |     0.1      | yes (new best)
+#     2      |  10   |     10      |   0.2   |     0.2      | yes (new best)
+def _record(epoch, step, ndcg10, best):
+    return {"epoch": epoch, "global_step": step, "recall@5": 0.1, "recall@10": 0.5,
+            "ndcg@5": 0.1, "ndcg@10": ndcg10, "best_ndcg@10": best}
+
+
+def _train_with_callback(tmp_path, monkeypatch, answers, general=None, sequences=HISTORY, batch_size=8):
+    """Runs 10 epochs; returns (records, compute_metrics Mock, save_checkpoint paths)."""
+    monkeypatch.chdir(tmp_path)  # the default checkpoint folder is relative to the working directory
+    records, answers = [], iter(answers)
+
+    def on_validation(record):
+        records.append(record)
+        return next(answers)
+
+    config_path = _config_path(tmp_path, save_model=True, general=general, num_epochs=10,
+                               eval_epoch_interval=5, checkpoint_metric=NDCG10, batch_size=batch_size)
+    with patch("train_sasrec.load_sequences", return_value=(sequences, 2, NUM_ITEMS)), \
+         patch("train_sasrec.compute_metrics", side_effect=[_report(0.1), _report(0.2)]) as compute, \
+         patch("train_sasrec.save_checkpoint") as save:
+        train_sasrec.run_training(config_path, on_validation=on_validation)
+    return records, compute, [c.args[6] for c in save.call_args_list]
+
+
+def test_the_callback_gets_one_record_per_validation(tmp_path, monkeypatch):
+    # the seq2seq trainer's record, so the search driver reports SASRec to Optuna unchanged
+    records, _, _ = _train_with_callback(tmp_path, monkeypatch, [False, False])
+    assert records == [_record(5, 5, 0.1, 0.1), _record(10, 10, 0.2, 0.2)]
+
+
+def test_global_step_counts_optimizer_steps(tmp_path, monkeypatch):
+    # two users at batch size 1: two optimizer steps per epoch, so steps 10 and 20 at epochs 5 and 10
+    two_users = {"train": {"userId": torch.tensor([0, 1]), "itemId": [[0], [2]], "itemId_fut": torch.tensor([1, 3])},
+                 "eval": HISTORY["eval"]}
+    records, _, _ = _train_with_callback(tmp_path, monkeypatch, [False, False], sequences=two_users, batch_size=1)
+    assert [(r["epoch"], r["global_step"]) for r in records] == [(5, 10), (10, 20)]
+
+
+def test_true_stops_training_after_that_validation(tmp_path, monkeypatch):
+    # stop at the first validation: its new best is saved, no second validation runs
+    records, compute, saved = _train_with_callback(tmp_path, monkeypatch, [True])
+    assert (records, compute.call_count, saved) == ([_record(5, 5, 0.1, 0.1)], 1, ["models/sasrec/sasrec-toys_best.pt"])
+
+
+def test_the_callback_must_return_a_bool(tmp_path, monkeypatch):
+    # a forgotten return (None) must not count as "continue"
+    with pytest.raises(TypeError, match="on_validation must return a bool, got NoneType"):
+        _train_with_callback(tmp_path, monkeypatch, [None])
+
+
+def test_checkpoint_folder_and_name_come_from_the_driver_keys(tmp_path, monkeypatch):
+    general = {"recommender_model_dir": str(tmp_path / "checkpoints"), "run_name": "recommender"}
+    _, _, saved = _train_with_callback(tmp_path, monkeypatch, [False, False], general=general)
+    assert saved == [str(tmp_path / "checkpoints" / "recommender_best.pt")] * 2
+
+
+def test_without_the_driver_keys_the_checkpoint_goes_to_models_sasrec(tmp_path, monkeypatch):
+    # no W&B run, so the name is the fallback sasrec-<category>
+    _, _, saved = _train_with_callback(tmp_path, monkeypatch, [False, False])
+    assert saved == ["models/sasrec/sasrec-toys_best.pt"] * 2
+
+
+def test_the_training_meta_names_the_saved_checkpoint(tmp_path, monkeypatch):
+    # the search driver reads best_model_path to test a final run
+    general = {"recommender_model_dir": str(tmp_path / "checkpoints"), "run_name": "recommender",
+               "meta_json": str(tmp_path / "meta" / "recommender.json")}
+    _train_with_callback(tmp_path, monkeypatch, [False, False], general=general)
+    meta = json.loads((tmp_path / "meta" / "recommender.json").read_text())
+    assert meta == {"recommender_run_name": "recommender",
+                    "best_model_path": str(tmp_path / "checkpoints" / "recommender_best.pt")}
+
+
+def test_without_meta_json_no_meta_is_written(tmp_path, monkeypatch):
+    # only the config file is in the folder (the checkpoint save is mocked)
+    _train_with_callback(tmp_path, monkeypatch, [False, False])
+    assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == ["sasrec.yaml"]
 
 
 def test_train_sasrec_does_not_load_the_seq2seq_scripts():
