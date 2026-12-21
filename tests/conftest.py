@@ -62,7 +62,6 @@ def minimal_config():
         },
         "model": {
             "quantizer_type": "rqvae",
-            "input_dimension": 32,
             "codebook_layers": 3,
             "codebook_size": 16,
             "quantization_method": "ste",

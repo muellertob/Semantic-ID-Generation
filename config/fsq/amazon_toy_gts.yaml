@@ -13,7 +13,6 @@ data:
 # model configuration (FSQ)
 model:
   quantizer_type: "fsq"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 30            # FSQ bottleneck dim (divisible by num_layers=3)
   codebook_layers: 3              # Equivalent to number of layers/tokens

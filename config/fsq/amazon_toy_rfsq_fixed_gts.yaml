@@ -13,7 +13,6 @@ data:
 # model configuration (residual FSQ in the latent: no projections, no quantizer parameters)
 model:
   quantizer_type: "rfsq_fixed"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 3             # must equal the number of entries in level_list
   codebook_layers: 3              # Number of residual quantizer stages

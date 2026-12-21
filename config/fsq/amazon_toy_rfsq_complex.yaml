@@ -9,7 +9,6 @@ data:
 # model configuration (Residual FSQ - Complex Bottleneck)
 model:
   quantizer_type: "rfsq"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 32            # Single global latent bottleneck
   codebook_layers: 3              # Number of residual quantizer stages

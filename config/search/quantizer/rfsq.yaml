@@ -7,7 +7,6 @@ data:
 
 model:
   quantizer_type: "rfsq_fixed"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 3             # must equal the number of entries in level_list (no projections)
   codebook_layers: 3              # residual quantizer stages

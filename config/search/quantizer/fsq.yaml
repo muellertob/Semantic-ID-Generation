@@ -7,7 +7,6 @@ data:
 
 model:
   quantizer_type: "fsq"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 36            # split into codebook_layers chunks, each projected to the grid's channels
   codebook_layers: 3              # tokens per item

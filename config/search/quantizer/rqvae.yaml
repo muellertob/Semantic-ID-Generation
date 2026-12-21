@@ -7,7 +7,6 @@ data:
 
 model:
   quantizer_type: "rqvae"
-  input_dimension: 768
   hidden_dimensions: [512, 256, 128]
   latent_dimension: 32            # TIGER 32, GRID 64
   codebook_layers: 3
