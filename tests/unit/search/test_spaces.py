@@ -17,7 +17,7 @@ from search.config_io import write_resolved_config
 from search.spaces import Overrides, grid, reference, space
 from search.stages import DRIVER_KEYS, config_parts
 
-DATASETS = ("toys", "music4all_onion")
+DATASETS = ("toys", "music4all_onion", "kuairec")
 QUANTIZERS = ("rqvae", "rqkmeans", "fsq", "rfsq")
 # the five spaces as (phase, quantizer); Phase B is the same for every quantizer
 TPE_STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("B", "rqvae")]

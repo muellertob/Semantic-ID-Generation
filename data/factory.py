@@ -1,5 +1,5 @@
-from data.loader import (load_amazon, load_amazon_sequences, load_movie_lens, load_onion,
-                         load_onion_sequences)
+from data.loader import (load_amazon, load_amazon_sequences, load_kuairec, load_kuairec_sequences, load_movie_lens,
+                         load_onion, load_onion_sequences)
 from data.protocols import get_split_config
 import logging
 
@@ -46,6 +46,12 @@ def load_data(config, split='train'):
             input_normalization=config.data.input_normalization,
             split=split,
         )
+    elif config.data.dataset == "kuairec":
+        data = load_kuairec(
+            split_config=get_split_config(config),
+            input_normalization=config.data.input_normalization,
+            split=split,
+        )
     elif config.data.dataset == "lastfm":
         raise NotImplementedError("LastFM dataset loading is not implemented yet.")
     else:
@@ -70,4 +76,6 @@ def load_sequences(config):
         return load_amazon_sequences(config.data.category, split_config)
     if config.data.dataset == "music4all_onion":
         return load_onion_sequences(split_config)
+    if config.data.dataset == "kuairec":
+        return load_kuairec_sequences(split_config)
     raise ValueError(f"No sequence data for dataset: {config.data.dataset}")

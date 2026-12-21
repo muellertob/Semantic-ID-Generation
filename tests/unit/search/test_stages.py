@@ -105,6 +105,8 @@ def _expected_quantizer_config(folder, meta_name):
 SEARCH = stages.SEARCH_CONFIGS
 PAIRS = [(dataset, quantizer) for dataset in ("toys", "music4all_onion")
          for quantizer in ("rqvae", "rqkmeans", "fsq", "rfsq")]
+# KuaiRec has no old per-dataset configs, so it stays out of PAIRS (the old-config tests use PAIRS)
+KUAIREC_PAIRS = [("kuairec", quantizer) for quantizer in ("rqvae", "rqkmeans", "fsq", "rfsq")]
 
 
 def test_fsq_trial_gets_its_dataset_parts_and_no_vocabulary_part():
@@ -123,7 +125,15 @@ def test_rqvae_trial_on_onion_gets_the_onion_parts():
          SEARCH / "recommender/music4all_onion.yaml"])
 
 
-@pytest.mark.parametrize("dataset, quantizer", PAIRS)
+def test_rqvae_trial_on_kuairec_gets_the_kuairec_parts():
+    # the driver finds a dataset by its file names
+    assert stages.config_parts("kuairec", "rqvae") == (
+        [SEARCH / "general.yaml", SEARCH / "data/kuairec.yaml", SEARCH / "quantizer/rqvae.yaml"],
+        [SEARCH / "general.yaml", SEARCH / "data/kuairec.yaml", SEARCH / "recommender/tiger.yaml",
+         SEARCH / "recommender/kuairec.yaml"])
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS + KUAIREC_PAIRS)
 def test_every_config_part_exists(dataset, quantizer):
     quantizer_parts, recommender_parts = stages.config_parts(dataset, quantizer)
     assert [part for part in quantizer_parts + recommender_parts if not part.is_file()] == []
@@ -657,3 +667,34 @@ def test_run_trial_leaves_only_what_the_stages_write(mocks, folder, study):
 
     assert sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file()) == \
         ["configs/recommender.yaml"]
+
+
+# KuaiRec has no old per-dataset configs; its search configs are Onion's with these differences (onion, kuairec).
+KUAIREC_DATASET_DIFF = {("data", "dataset"): ("music4all_onion", "kuairec"),
+                        ("general", "wandb_project_quantizer"): ("mt-onion-quantizer", "mt-kuairec-quantizer")}
+
+
+def _diff(onion, kuairec):
+    """{(section, key): (onion value, kuairec value)} for every key whose value differs or exists in one only."""
+    keys = {(section, key) for config in (onion, kuairec) for section in config for key in config[section]}
+    value = lambda config, section, key: config.get(section, {}).get(key, "MISSING")
+    return {k: (value(onion, *k), value(kuairec, *k)) for k in keys if value(onion, *k) != value(kuairec, *k)}
+
+
+@pytest.mark.parametrize("quantizer", ["rqvae", "rqkmeans", "fsq", "rfsq"])
+def test_kuairec_quantizer_config_is_onions_up_to_dataset_and_wandb_project(quantizer, tmp_path):
+    # every Stage-1 setting stays the searched default of the other datasets
+    onion = _merged(stages.config_parts("music4all_onion", quantizer)[0], tmp_path)
+    kuairec = _merged(stages.config_parts("kuairec", quantizer)[0], tmp_path)
+    assert _diff(onion, kuairec) == KUAIREC_DATASET_DIFF
+
+
+def test_kuairec_recommender_config_is_onions_up_to_dataset_budget_and_wandb_projects(tmp_path):
+    # 100k steps at 28 steps per epoch (7,154 train rows / 256); an evaluation delay of 10,220 >= 10,200 steps
+    onion = _merged(stages.config_parts("music4all_onion", "rqvae")[1], tmp_path)
+    kuairec = _merged(stages.config_parts("kuairec", "rqvae")[1], tmp_path)
+    assert _diff(onion, kuairec) == {
+        **KUAIREC_DATASET_DIFF,
+        ("seq2seq", "num_epochs"): (1961, 3572),
+        ("seq2seq", "eval_delay_epochs"): (200, 365),
+        ("general", "wandb_project_recommender"): ("mt-onion-recommender", "mt-kuairec-recommender")}

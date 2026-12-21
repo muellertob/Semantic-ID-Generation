@@ -15,6 +15,8 @@ from data.protocols import SplitConfig
 ONION = {"data": {"dataset": "music4all_onion", "input_normalization": "none",
                   "split_protocol": "gts", "gts_q_test": 0.8, "gts_q_val": 0.7}}
 AMAZON = {"data": {**ONION["data"], "dataset": "amazon", "category": "toys"}}
+# KuaiRec's own config uses 0.9 / 0.9, so a KuaiRec branch with a fixed split also fails
+KUAIREC = {"data": {**ONION["data"], "dataset": "kuairec"}}
 GTS_SPLIT = SplitConfig("gts", 0.8, 0.7)
 
 
@@ -82,3 +84,29 @@ def test_load_sequences_raises_for_unknown_dataset_instead_of_falling_back():
             load_sequences(config)
     load_amazon_sequences.assert_not_called()
     load_onion_sequences.assert_not_called()
+
+
+def test_load_data_sends_kuairec_config_to_load_kuairec_with_the_run_split_settings():
+    # Stage 1 and SID generation read the items through load_data
+    config = OmegaConf.create(KUAIREC)
+    items = torch.zeros(3, 2)
+    with patch("data.factory.load_kuairec", return_value=items) as load_kuairec, \
+            patch("data.factory.load_onion") as load_onion, patch("data.factory.load_amazon") as load_amazon:
+        result = load_data(config, split="all")
+    load_kuairec.assert_called_once_with(split_config=GTS_SPLIT, input_normalization="none", split="all")
+    load_onion.assert_not_called()
+    load_amazon.assert_not_called()
+    assert result is items
+
+
+def test_load_sequences_sends_kuairec_config_to_load_kuairec_sequences():
+    # the Stage-2 scripts get the KuaiRec rows
+    config = OmegaConf.create(KUAIREC)
+    with patch("data.factory.load_kuairec_sequences", return_value=("seqs", 2, 3)) as load_kuairec_sequences, \
+            patch("data.factory.load_onion_sequences") as load_onion_sequences, \
+            patch("data.factory.load_amazon_sequences") as load_amazon_sequences:
+        result = load_sequences(config)
+    assert result == ("seqs", 2, 3)
+    load_kuairec_sequences.assert_called_once_with(GTS_SPLIT)
+    load_onion_sequences.assert_not_called()
+    load_amazon_sequences.assert_not_called()

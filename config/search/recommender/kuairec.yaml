@@ -1,0 +1,7 @@
+# The KuaiRec step budget: the same 100k steps as on Toys and Onion.
+seq2seq:
+  num_epochs: 3572                # x 28 steps (7,154 train rows / batch 256) = 100,016 steps
+  eval_delay_epochs: 365          # x 28 steps = 10,220 steps, at least the 10,200 of Toys and Onion
+
+general:
+  wandb_project_recommender: "mt-kuairec-recommender" # read by train_seq2seq; the driver's wandb_project wins
