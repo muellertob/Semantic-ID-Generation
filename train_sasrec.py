@@ -22,6 +22,18 @@ from utils.seed import set_seed, seed_worker, get_seeded_generator
 logger = logging.getLogger(__name__)
 
 
+def training_items_per_user(train_rows):
+    """
+    S^u of the negative sampler: per user, the 1-based items of their training rows (history and
+    target), i.e. their interactions up to the validation cut.
+    """
+    items = {}
+    for user, history, target in zip(train_rows['userId'].tolist(), train_rows['itemId'],
+                                     train_rows['itemId_fut'].tolist()):
+        items.setdefault(user, set()).update(item + 1 for item in [*history, target])
+    return items
+
+
 def compute_metrics(model, dataloader, device, k_list):
     """
     Retrieval metrics of SASRec through MetricAccumulator, as for the SID models: the scores at
@@ -133,8 +145,8 @@ def run_training(config_path, resume_path=None, overrides=None):
     if use_wandb:
         wandb.watch(model, log="all")
 
-    # optimizer
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    # optimizer: beta2 0.98 as in the official SASRec code; the paper names only Adam
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.98))
 
     # resume
     start_epoch = 0
@@ -151,6 +163,14 @@ def run_training(config_path, resume_path=None, overrides=None):
         logger.info(f"Resumed from epoch {start_epoch}, best {checkpoint_metric}={best_metric:.4f}")
 
     k_list = VALIDATION_K_LIST
+    user_items = training_items_per_user(sequences['train'])
+    # own generators, so the logged validation loss does not shift the training stream
+    train_negative_rng = torch.Generator().manual_seed(seed)
+
+    def negatives(batch, generator):
+        """Negatives of a batch, drawn outside each row's S^u (empty for users without training rows)."""
+        seen = [user_items.get(user, frozenset()) for user in batch['user_ids'].tolist()]
+        return sample_negatives(batch['pos_seq'], num_items, seen, generator).to(device)
 
     # training loop
     for epoch in range(start_epoch, num_epochs):
@@ -164,8 +184,7 @@ def run_training(config_path, resume_path=None, overrides=None):
             # the target at the last position, 0 elsewhere
             pos_items = batch['pos_seq'].to(device)
 
-            # sample negatives
-            neg_items = sample_negatives(pos_items, num_items).to(device)
+            neg_items = negatives(batch, train_negative_rng)
 
             optimizer.zero_grad()
             loss = model.compute_loss(item_seq, pos_items, neg_items)
@@ -179,7 +198,8 @@ def run_training(config_path, resume_path=None, overrides=None):
         avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
         log_dict = {'train_loss': avg_loss, 'epoch': epoch}
 
-        # compute eval loss
+        # compute eval loss; reseeded every epoch, so every epoch uses the same validation negatives
+        eval_negative_rng = torch.Generator().manual_seed(seed)
         model.eval()
         eval_loss = 0.0
         eval_batches = 0
@@ -187,7 +207,7 @@ def run_training(config_path, resume_path=None, overrides=None):
             for batch in eval_loader:
                 item_seq = batch['item_seq'].to(device)
                 pos_items = batch['pos_seq'].to(device)
-                neg_items = sample_negatives(pos_items, num_items).to(device)
+                neg_items = negatives(batch, eval_negative_rng)
                 loss = model.compute_loss(item_seq, pos_items, neg_items)
                 eval_loss += loss.item()
                 eval_batches += 1

@@ -154,34 +154,41 @@ class TestLossComputation:
 # ---------------------------------------------------------------------------
 
 class TestNegativeSampling:
+    # S^u is given 1-based, as the sampler gets it; 0 in pos_items marks a position without loss
 
-    def test_negative_samples_shape(self):
-        """Negative samples have shape [B, max_len]."""
+    def test_negatives_avoid_the_users_training_items(self):
+        # 6 items, S^u {1, 2, 3, 4} holding the positive 4: only 5 and 6 are left
+        # (200 draws miss one of them with probability 2 * 0.5**200)
         from modules.sasrec.model import sample_negatives
 
-        B, max_len, num_items = 4, 10, 100
-        pos_items = torch.randint(1, num_items + 1, (B, max_len))
-        neg_items = sample_negatives(pos_items, num_items)
-        assert neg_items.shape == (B, max_len)
+        torch.manual_seed(0)
+        pos_items = torch.full((200, 1), 4)
+        neg_items = sample_negatives(pos_items, 6, [{1, 2, 3, 4}] * 200)
+        assert set(neg_items.flatten().tolist()) == {5, 6}
 
-    def test_negatives_differ_from_positives(self):
-        """No negative sample equals its corresponding positive item."""
+    def test_a_positive_outside_the_training_items_is_excluded_too(self):
+        # a validation target 5 lies outside S^u {1, 2, 3, 4}: only 6 is left
         from modules.sasrec.model import sample_negatives
 
-        B, max_len, num_items = 8, 20, 1000
-        pos_items = torch.randint(1, num_items + 1, (B, max_len))
-        neg_items = sample_negatives(pos_items, num_items)
-        assert torch.all(neg_items != pos_items)
+        torch.manual_seed(0)
+        pos_items = torch.full((200, 1), 5)
+        neg_items = sample_negatives(pos_items, 6, [{1, 2, 3, 4}] * 200)
+        assert set(neg_items.flatten().tolist()) == {6}
 
-    def test_negatives_in_valid_range(self):
-        """All negative samples are in [1, num_items]."""
+    def test_only_target_positions_get_a_negative(self):
+        # 4 items, S^u {1, 2, 3} with the positive 3 at the last position: its negative is 4,
+        # the padded positions keep 0
         from modules.sasrec.model import sample_negatives
 
-        num_items = 50
-        pos_items = torch.randint(1, num_items + 1, (4, 10))
-        neg_items = sample_negatives(pos_items, num_items)
-        assert neg_items.min().item() >= 1
-        assert neg_items.max().item() <= num_items
+        neg_items = sample_negatives(torch.tensor([[0, 0, 3]]), 4, [{1, 2, 3}])
+        assert neg_items.tolist() == [[0, 0, 4]]
+
+    def test_no_valid_negative_fails_loudly(self):
+        # 4 items: S^u {1, 2, 3} and the positive 4 leave nothing to draw
+        from modules.sasrec.model import sample_negatives
+
+        with pytest.raises(ValueError, match="no negative for row 0"):
+            sample_negatives(torch.tensor([[0, 4]]), 4, [{1, 2, 3}])
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +208,7 @@ class TestTrainStep:
 
         item_seq = torch.tensor([[0, 0, 3, 5, 10], [0, 1, 2, 8, 15]])
         pos_items = torch.tensor([[0, 3, 5, 10, 20], [1, 2, 8, 15, 30]])
-        neg_items = sample_negatives(pos_items, num_items)
+        neg_items = sample_negatives(pos_items, num_items, [set(), set()])
 
         optimizer.zero_grad()
         loss = model.compute_loss(item_seq, pos_items, neg_items)

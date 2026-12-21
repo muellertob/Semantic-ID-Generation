@@ -58,6 +58,60 @@ def test_training_loop_trains_on_the_sub_sequence_sampler(tmp_path):
     assert pos_items.tolist() == [[0, 0, 0, 2]]
 
 
+def test_training_items_come_from_the_train_rows_not_the_eval_rows(tmp_path):
+    # S^u of user 0 from the train row (history raw [0], target raw 1) is {1, 2} 1-based; the
+    # eval row's target raw 2 (3 after +1) lies after the validation cut and stays drawable
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
+         patch("train_sasrec.sample_negatives", side_effect=train_sasrec.sample_negatives) as sample:
+        train_sasrec.run_training(_config_path(tmp_path))
+
+    # first call = the training batch
+    _, _, user_items, _ = sample.call_args_list[0].args
+    assert user_items == [{1, 2}]
+
+
+def test_adam_uses_the_config_lr_and_the_official_betas(tmp_path):
+    # official SASRec code: Adam with beta2 0.98; lr from the config
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
+         patch("train_sasrec.torch.optim.Adam", wraps=torch.optim.Adam) as adam:
+        train_sasrec.run_training(_config_path(tmp_path))
+
+    adam.assert_called_once()
+    assert adam.call_args.kwargs == {"lr": 0.001, "betas": (0.9, 0.98)}
+
+
+def _drawn_negatives(tmp_path, sequences, num_users, **sasrec):
+    """Runs training; returns the negatives of every sample_negatives call, in call order."""
+    drawn, sample_negatives = [], train_sasrec.sample_negatives
+
+    def record(*args):
+        negatives = sample_negatives(*args)
+        drawn.append(negatives.tolist())
+        return negatives
+
+    with patch("train_sasrec.load_sequences", return_value=(sequences, num_users, NUM_ITEMS)), \
+         patch("train_sasrec.sample_negatives", side_effect=record):
+        train_sasrec.run_training(_config_path(tmp_path, **sasrec))
+    return drawn
+
+
+def test_every_epoch_uses_the_same_validation_negatives(tmp_path):
+    # 1 train row, 1 eval row; calls per epoch: training batch, then validation loss
+    drawn = _drawn_negatives(tmp_path, HISTORY, 1, num_epochs=2)
+    assert drawn[3] == drawn[1]
+
+
+def test_the_validation_loss_does_not_shift_the_training_negatives(tmp_path):
+    # a second eval row (user 1, no training row, so empty S^u) makes the validation loss draw
+    # once more; the training negatives of both epochs stay the same
+    more_eval = {**HISTORY, "eval": {"userId": torch.tensor([0, 1]), "itemId": [[0, 1], [3]],
+                                     "itemId_fut": torch.tensor([2, 4])}}
+    one_eval_row = _drawn_negatives(tmp_path, HISTORY, 1, num_epochs=2)
+    two_eval_rows = _drawn_negatives(tmp_path, more_eval, 2, num_epochs=2)
+    # training calls: index 0 (epoch 1) and 2 (epoch 2)
+    assert (two_eval_rows[0], two_eval_rows[2]) == (one_eval_row[0], one_eval_row[2])
+
+
 # ---- checkpoint selection ----------------------------------------------------------------
 # compute_metrics is replaced by fixed reports, one per evaluation, and save_checkpoint by a Mock;
 # each saved checkpoint is read back as (epoch index, value, metric name).

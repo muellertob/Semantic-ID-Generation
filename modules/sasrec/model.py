@@ -12,13 +12,34 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def sample_negatives(pos_items: torch.Tensor, num_items: int) -> torch.Tensor:
-    """Sample one negative item per position, ensuring it differs from the positive."""
-    neg_items = torch.randint(1, num_items + 1, pos_items.shape, device=pos_items.device)
-    collisions = neg_items == pos_items
-    while collisions.any():
-        neg_items[collisions] = torch.randint(1, num_items + 1, (collisions.sum(),), device=pos_items.device)
-        collisions = neg_items == pos_items
+def sample_negatives(pos_items: torch.Tensor, num_items: int, user_items: list,
+                     generator: torch.Generator = None) -> torch.Tensor:
+    """
+    One negative per target position, uniform over the items the user did not train on
+    (j not in S^u, paper Sec. III-E; official sampler) and never the positive itself.
+
+    Args:
+        pos_items: [B, L] 1-based targets; 0 marks a position without loss (no negative)
+        num_items: number of items, IDs 1..num_items
+        user_items: per row, the set of the user's 1-based training items (S^u)
+        generator: CPU random generator of the draws (default: the global one)
+
+    Returns:
+        [B, L] negatives, 0 where pos_items is 0.
+
+    Raises:
+        ValueError: if S^u and the positive cover every item.
+    """
+    neg_items = torch.zeros_like(pos_items)
+    for row, col in pos_items.nonzero().tolist():
+        positive, seen = pos_items[row, col].item(), user_items[row]
+        if len(seen) + (positive not in seen) >= num_items:
+            raise ValueError(f"no negative for row {row}: its training items and the positive "
+                             f"cover all {num_items} items")
+        negative = positive
+        while negative == positive or negative in seen:
+            negative = torch.randint(1, num_items + 1, (1,), generator=generator).item()
+        neg_items[row, col] = negative
     return neg_items
 
 
