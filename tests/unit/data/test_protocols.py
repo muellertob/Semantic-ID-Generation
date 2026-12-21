@@ -1,6 +1,6 @@
 """
 Unit tests for data/protocols.py: SplitConfig, the leave-one-out and the global temporal
-split (GTS) builders and the SASRec protocol guard.
+split (GTS) builders.
 
 GTS fixture: with q_test = q_val = 0.75 the cutoffs are day 9 (t_val) and day 16 (t_test);
 item ids go through a non-trivial permutation.
@@ -20,8 +20,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from data.protocols import (SplitConfig, build_gts_split, build_loo_split, check_sasrec_protocol,
-                            get_split_config)
+from data.protocols import SplitConfig, build_gts_split, build_loo_split, get_split_config
 
 DAY = 86_400
 PERM = torch.tensor([3, 7, 0, 9, 2, 5, 8, 1, 4, 6])  # P5 item p -> PERM[p - 1]
@@ -261,20 +260,3 @@ class TestGtsInvariants:
         assert (s["users"], s["interactions"]) == (7, 39)
         assert (s["train_rows"], s["eval_rows"], s["test_rows"], s["test_cold_rows"]) == (5, 3, 5, 4)
         assert (s["test_users"], s["test_cold_users"], s["stage1_items"]) == (3, 3, 8)
-
-
-def cfg(**data):
-    return OmegaConf.create({"data": data})
-
-
-GTS = dict(split_protocol="gts", gts_q_test=0.9, gts_q_val=0.9)
-
-
-class TestSasrecGuard:
-    def test_accepts_loo_and_default(self):
-        check_sasrec_protocol(cfg(split_protocol="loo"))
-        check_sasrec_protocol(cfg(category="toys"))
-
-    def test_rejects_gts(self):
-        with pytest.raises(NotImplementedError, match="leave-one-out"):
-            check_sasrec_protocol(cfg(**GTS))

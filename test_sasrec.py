@@ -6,7 +6,7 @@ the cold test split) with the evaluation of the SID models: same rows, input win
 meta JSON layout (utils/meta_json.py).
 
 Usage:
-    python main.py test-sasrec --config config/config_amazon_sasrec.yaml --model_path models/<id>.pt
+    python main.py test-sasrec --config config/sasrec/toys.yaml --model_path models/<id>.pt
 """
 import logging
 import os
@@ -17,8 +17,8 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from data.factory import load_sequences
-from data.protocols import check_sasrec_protocol, get_split_config
-from data.sequence import SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn
+from data.protocols import get_split_config
+from data.sequence import SemanticIDSequenceDataset, get_max_history_len, identity_ids, sasrec_eval_collate_fn
 from modules.sasrec.model import SASRec
 from train_sasrec import compute_metrics
 from utils.meta_json import build_test_meta, write_meta_json
@@ -52,7 +52,6 @@ def run_testing(config_path, model_path, overrides=None):
     set_seed(seed)
         
     logger.info(f"Configuration:\n{OmegaConf.to_yaml(config)}")
-    check_sasrec_protocol(config)
     device_str = config.general.get('device', None)
     if device_str is not None:
         device = torch.device(device_str)
@@ -64,7 +63,7 @@ def run_testing(config_path, model_path, overrides=None):
     hidden_dim = sc.hidden_dim
     num_blocks = sc.num_blocks
     num_heads = sc.num_heads
-    max_seq_len = sc.max_seq_len
+    max_seq_len = get_max_history_len(config, 'sasrec')
     dropout = sc.dropout
 
     # data

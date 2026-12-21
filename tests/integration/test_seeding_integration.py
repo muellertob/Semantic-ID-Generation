@@ -60,7 +60,7 @@ def test_sasrec_training_calls_set_seed(tmp_path):
     config = {
         "sasrec": {
             "hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.1,
-            "max_seq_len": 5, "learning_rate": 0.001, "batch_size": 2, "num_epochs": 1
+            "max_history_len": 5, "learning_rate": 0.001, "batch_size": 2, "num_epochs": 1
         },
         "data": {"dataset": "amazon", "category": "beauty"},
         "general": {"seed": 456, "use_wandb": False}

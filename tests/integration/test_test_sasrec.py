@@ -2,15 +2,19 @@
 Integration tests for test_sasrec.py: the test splits are evaluated with the SID models' metrics
 and written in the meta layout of utils/meta_json.py.
 """
+import json
 import math
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
+import test_sasrec
+from modules.sasrec.model import SASRec
 from test_sasrec import evaluate_test_splits
 
 REPO = Path(__file__).resolve().parents[2]  # repository root, where the scripts live
@@ -78,6 +82,42 @@ def test_empty_cold_split_gives_counts_only():
     model = MagicMock(side_effect=[_scores([(1, 1), (2, 6), (4, 1)])])
     meta = evaluate_test_splits(model, _sequences(EMPTY_COLD), NUM_ITEMS, 4, "gts", torch.device("cpu"))
     assert meta["cold"] == {"counts": {"num_users": 0, "num_rows": 0}}
+
+
+# ---- run_testing: a trained checkpoint, the config's protocol and window ---------------------
+GTS = {"dataset": "amazon", "category": "toys", "split_protocol": "gts", "gts_q_test": 0.9, "gts_q_val": 0.9}
+
+
+def _run_testing(tmp_path, window):
+    """Tests a fresh checkpoint of window `window` under GTS; returns (meta JSON, forward Mock)."""
+    sasrec = {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0,
+              "max_history_len": window, "batch_size": 8}
+    model = SASRec(num_items=NUM_ITEMS, hidden_dim=8, num_blocks=1, num_heads=1, max_seq_len=window,
+                   dropout=0.0)
+    torch.save({"model_state_dict": model.state_dict()}, tmp_path / "model.pt")
+    meta_path = tmp_path / "meta" / "test.json"
+    config = {"sasrec": sasrec, "data": GTS,
+              "general": {"seed": 1, "device": "cpu", "meta_json": str(meta_path)}}
+    OmegaConf.save(OmegaConf.create(config), tmp_path / "sasrec.yaml")
+
+    with patch("test_sasrec.load_sequences", return_value=(_sequences(EMPTY_COLD), 2, NUM_ITEMS)), \
+         patch.object(SASRec, "forward", autospec=True, side_effect=SASRec.forward) as forward:
+        test_sasrec.run_testing(str(tmp_path / "sasrec.yaml"), str(tmp_path / "model.pt"))
+    return json.loads(meta_path.read_text()), forward
+
+
+def test_testing_runs_under_the_global_temporal_split(tmp_path):
+    # the meta has the GTS layout: the cold test split (empty here, so counts only)
+    meta, _ = _run_testing(tmp_path, window=4)
+    assert meta["cold"] == {"counts": {"num_users": 0, "num_rows": 0}}
+
+
+def test_testing_uses_the_window_of_the_sasrec_section(tmp_path):
+    # max_history_len 2 sizes the rebuilt model (else the 2-row checkpoint would not load) and
+    # cuts every test history to its last 2 items
+    _, forward = _run_testing(tmp_path, window=2)
+    _, item_seq = forward.call_args_list[0].args
+    assert item_seq.shape[1] == 2
 
 
 def test_test_sasrec_does_not_load_the_seq2seq_scripts():

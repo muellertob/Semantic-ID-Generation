@@ -68,15 +68,6 @@ def get_split_config(config) -> SplitConfig:
     return SplitConfig(protocol)
 
 
-def check_sasrec_protocol(config):
-    """Raise a NotImplementedError unless the config uses the leave-one-out split."""
-    split_config = get_split_config(config)
-    if split_config.protocol != "loo":
-        raise NotImplementedError(
-            f"SASRec supports only the leave-one-out split protocol, got "
-            f"data.split_protocol={split_config.protocol!r}.")
-
-
 def _pack(cols: dict) -> dict:
     """Column lists of one split to its row layout."""
     rows = {

@@ -29,14 +29,14 @@ HISTORY = {
     "eval": {"userId": torch.tensor([0]), "itemId": [[0, 1]], "itemId_fut": torch.tensor([2])},
 }
 NUM_ITEMS = 10  # at least the largest validation k: the last epoch ranks the top 10
-SASREC = {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0, "max_seq_len": 4,
+SASREC = {"hidden_dim": 8, "num_blocks": 1, "num_heads": 1, "dropout": 0.0, "max_history_len": 4,
           "learning_rate": 0.001, "batch_size": 8, "num_epochs": 1}
 
 
-def _config_path(tmp_path, save_model=False, **sasrec):
+def _config_path(tmp_path, save_model=False, data=None, **sasrec):
     config = {
         "sasrec": {**SASREC, **sasrec},
-        "data": {"dataset": "amazon", "category": "toys"},
+        "data": data or {"dataset": "amazon", "category": "toys"},
         "general": {"seed": 1, "use_wandb": False, "save_model": save_model, "device": "cpu"},
     }
     path = str(tmp_path / "sasrec.yaml")
@@ -112,6 +112,41 @@ def test_the_validation_loss_does_not_shift_the_training_negatives(tmp_path):
     assert (two_eval_rows[0], two_eval_rows[2]) == (one_eval_row[0], one_eval_row[2])
 
 
+GTS = {"dataset": "amazon", "category": "toys", "split_protocol": "gts", "gts_q_test": 0.9, "gts_q_val": 0.9}
+
+
+def test_training_runs_under_the_global_temporal_split(tmp_path, monkeypatch):
+    # the same rows as the SID models; the one epoch is validated and its checkpoint saved
+    _, saved = _train(tmp_path, monkeypatch, [_report(0.1)], data=GTS, checkpoint_metric=NDCG10)
+    assert saved == [(0, 0.1, "ndcg@10")]
+
+
+def test_training_runs_on_a_dataset_without_a_category(tmp_path, monkeypatch):
+    # Onion's data section has no category (as config/search/data/music4all_onion.yaml)
+    onion = {"dataset": "music4all_onion", "split_protocol": "gts", "gts_q_test": 0.9, "gts_q_val": 0.9}
+    _, saved = _train(tmp_path, monkeypatch, [_report(0.1)], data=onion, checkpoint_metric=NDCG10)
+    assert saved == [(0, 0.1, "ndcg@10")]
+
+
+def test_training_uses_the_window_of_the_sasrec_section(tmp_path):
+    # max_history_len 2 cuts every history to its last 2 items and sizes the position table
+    with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
+         patch.object(SASRec, "compute_loss", autospec=True,
+                      side_effect=SASRec.compute_loss) as compute_loss:
+        train_sasrec.run_training(_config_path(tmp_path, max_history_len=2))
+
+    model, item_seq, _, _ = compute_loss.call_args_list[0].args
+    assert (item_seq.shape[1], model.position_embedding.num_embeddings) == (2, 2)
+
+
+@pytest.mark.parametrize("dataset", ["toys", "music4all_onion"])
+def test_the_sasrec_configs_use_the_rows_of_the_sid_search(dataset):
+    # same dataset, protocol and quantiles, so the same train / eval / test rows
+    sasrec = OmegaConf.load(REPO / "config" / "sasrec" / f"{dataset}.yaml")
+    sid = OmegaConf.load(REPO / "config" / "search" / "data" / f"{dataset}.yaml")
+    assert sasrec.data == sid.data
+
+
 # ---- checkpoint selection ----------------------------------------------------------------
 # compute_metrics is replaced by fixed reports, one per evaluation, and save_checkpoint by a Mock;
 # each saved checkpoint is read back as (epoch index, value, metric name).
@@ -122,10 +157,10 @@ def _report(ndcg10, recall5=0.1):
     return {"recall": {5: recall5, 10: 0.5}, "ndcg": {5: 0.1, 10: ndcg10}}
 
 
-def _train(tmp_path, monkeypatch, reports, resume_path=None, **sasrec):
+def _train(tmp_path, monkeypatch, reports, resume_path=None, data=None, **sasrec):
     """Runs training; returns the compute_metrics Mock and the saved (epoch, value, name) list."""
     monkeypatch.chdir(tmp_path)  # the checkpoint folder is relative to the working directory
-    config_path = _config_path(tmp_path, save_model=True, **sasrec)
+    config_path = _config_path(tmp_path, save_model=True, data=data, **sasrec)
     with patch("train_sasrec.load_sequences", return_value=(HISTORY, 1, NUM_ITEMS)), \
          patch("train_sasrec.compute_metrics", side_effect=reports) as compute, \
          patch("train_sasrec.save_checkpoint") as save:

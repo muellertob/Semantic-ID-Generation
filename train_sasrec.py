@@ -10,13 +10,12 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from data.factory import load_sequences
-from data.protocols import check_sasrec_protocol
-from data.sequence import (SemanticIDSequenceDataset, identity_ids, sasrec_eval_collate_fn,
-                           sasrec_train_collate_fn)
+from data.sequence import (SemanticIDSequenceDataset, get_max_history_len, identity_ids,
+                           sasrec_eval_collate_fn, sasrec_train_collate_fn)
 from modules.sasrec.model import SASRec, sample_negatives
 from utils.checkpoint import DEFAULT_EVAL_EPOCH_INTERVAL, get_checkpoint_metric, save_checkpoint
 from utils.metrics import MetricAccumulator, VALIDATION_K_LIST
-from utils.wandb import get_run_name, wandb_login
+from utils.wandb import get_run_name, wandb_init, wandb_login
 from utils.seed import set_seed, seed_worker, get_seeded_generator
 
 logger = logging.getLogger(__name__)
@@ -75,7 +74,6 @@ def run_training(config_path, resume_path=None, overrides=None):
     
     logging.basicConfig(level=logging.INFO)
 
-    check_sasrec_protocol(config)
     ckpt_metric, ckpt_k = get_checkpoint_metric(config, section='sasrec')  # fails before any data is loaded
     checkpoint_metric = f"{ckpt_metric}@{ckpt_k}"  # checkpoint key and log name, e.g. 'ndcg@10'
 
@@ -91,7 +89,7 @@ def run_training(config_path, resume_path=None, overrides=None):
     hidden_dim = sc.hidden_dim
     num_blocks = sc.num_blocks
     num_heads = sc.num_heads
-    max_seq_len = sc.max_seq_len
+    max_seq_len = get_max_history_len(config, 'sasrec')
     dropout = sc.dropout
     batch_size = sc.batch_size
     lr = sc.learning_rate
@@ -103,13 +101,11 @@ def run_training(config_path, resume_path=None, overrides=None):
     use_wandb = config.general.get('use_wandb', False)
     if use_wandb:
         wandb_login()
-        wandb.init(
-            project=config.general.get('wandb_project_sasrec', 'sasrec-benchmark'),
-            config=OmegaConf.to_container(config, resolve=True),
-            resume="never"
-        )
+        wandb_init(config, project=config.general.get('wandb_project_sasrec', 'sasrec-benchmark'),
+                   job_type="sasrec-train")
 
-    model_id = get_run_name(fallback=f"sasrec-{config.data.category}")
+    # datasets without a category (Onion) are named by the dataset
+    model_id = get_run_name(fallback=f"sasrec-{config.data.get('category', config.data.dataset)}")
     logger.info(f"SASRec run name: {model_id}")
 
     # data

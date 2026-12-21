@@ -2,12 +2,12 @@ import torch
 from torch.utils.data import Dataset
 
 
-def get_max_history_len(config):
+def get_max_history_len(config, section='seq2seq'):
     """
     Length of the model-input history window: the number of most recent history items the
-    recommender sees (config.seq2seq.max_history_len, 20 by default).
+    recommender sees (<section>.max_history_len, 'seq2seq' or 'sasrec'; 20 by default for both).
     """
-    return config.seq2seq.get('max_history_len', 20)
+    return config[section].get('max_history_len', 20)
 
 
 class SemanticIDSequenceDataset(Dataset):

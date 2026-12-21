@@ -6,8 +6,11 @@ sasrec_train_collate_fn / sasrec_eval_collate_fn: SASRec input from the SID data
 from unittest.mock import patch
 
 import torch
+from omegaconf import OmegaConf
+
 from data.sequence import (SemanticIDSequenceDataset, collate_fn, collate_fn_with_augmentation,
-                           identity_ids, sasrec_eval_collate_fn, sasrec_train_collate_fn)
+                           get_max_history_len, identity_ids, sasrec_eval_collate_fn,
+                           sasrec_train_collate_fn)
 
 # 6 items with 2-layer SIDs: item i -> (i, 10 + i)
 SEMANTIC_IDS = torch.stack([torch.arange(6), torch.arange(6) + 10], dim=1)
@@ -207,3 +210,17 @@ def test_sasrec_eval_batch_carries_the_fields_of_the_metric_accumulator():
     assert batch["user_ids"].tolist() == [5]
     assert batch["seen_tuples"].tolist() == [[[0], [1], [2], [3], [4], [5]]]
     assert batch["is_last"].tolist() == [True]
+
+
+# ---- input window: each model's section, one default ---------------------------------------
+
+def test_the_window_is_read_from_the_given_models_section():
+    # different values in the two sections: each model reads its own
+    config = OmegaConf.create({"seq2seq": {"max_history_len": 5}, "sasrec": {"max_history_len": 7}})
+    assert (get_max_history_len(config), get_max_history_len(config, "sasrec")) == (5, 7)
+
+
+def test_both_models_share_the_default_window_of_20():
+    # neither section sets the key: the task window (the last 20 items) for both
+    config = OmegaConf.create({"seq2seq": {}, "sasrec": {}})
+    assert (get_max_history_len(config), get_max_history_len(config, "sasrec")) == (20, 20)

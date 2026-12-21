@@ -1,0 +1,29 @@
+# SASRec on Amazon Toys: the rows of the SID search (the data section equals config/search/data/toys.yaml),
+# the paper's model and optimizer values (Kang & McAuley 2018, pp.7-8) until the search; the input window is
+# the shared default (sasrec.max_history_len, 20).
+data:
+  dataset: "amazon"
+  category: "toys"
+  split_protocol: "gts"           # global temporal split
+  gts_q_test: 0.9
+  gts_q_val: 0.9
+
+sasrec:
+  hidden_dim: 50
+  num_blocks: 2
+  num_heads: 1
+  dropout: 0.5
+  learning_rate: 0.001
+  batch_size: 128
+  num_epochs: 200                 # prior; fixed from the pilot training curves
+  eval_epoch_interval: 5
+  checkpoint_metric:
+    metric: ndcg                  # recall | ndcg
+    k: 10                         # 5 | 10
+  num_workers: 4
+
+general:
+  use_wandb: true
+  wandb_entity: "tobias-mueller99-johannes-kepler-universit-t-linz"  # as config/search/general.yaml
+  wandb_project_sasrec: "mt-amazon-sasrec"
+  save_model: true
