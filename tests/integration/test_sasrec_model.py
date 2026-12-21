@@ -1,6 +1,8 @@
 """
 TDD tests for SASRec benchmark model.
 """
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -147,6 +149,87 @@ class TestLossComputation:
             loss = model.compute_loss(item_seq, pos_items, neg_items)
 
         assert loss.item() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Built like the original: sqrt(d), Glorot init, attention of Eq. 3 with the padding key mask
+# ---------------------------------------------------------------------------
+
+def _small_model(num_blocks=1, num_items=6, max_seq_len=3):
+    from modules.sasrec.model import SASRec
+    return SASRec(num_items=num_items, hidden_dim=4, num_blocks=num_blocks, num_heads=1,
+                  max_seq_len=max_seq_len, dropout=0.0)
+
+
+class TestBuiltLikeTheOriginal:
+
+    def test_item_embedding_is_scaled_by_sqrt_d_the_position_embedding_not(self):
+        # d 4, sqrt(d) 2; input [[0, 1]]: padding -> 0; item 1 -> 2 * [1, 2, 3, 4] + 0.5
+        model = _small_model(max_seq_len=2).eval()
+        with torch.no_grad():
+            model.item_embedding.weight[1] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+            model.position_embedding.weight[:] = 0.5
+            embedded = model.embed(torch.tensor([[0, 1]]))
+        assert embedded.tolist() == [[[0.0, 0.0, 0.0, 0.0], [2.5, 4.5, 6.5, 8.5]]]
+
+    def test_scores_use_the_unscaled_item_table(self):
+        # sqrt(d) scales only the input, not the scoring table
+        model = _small_model().eval()
+        item_seq = torch.tensor([[0, 2, 5]])
+        with torch.no_grad():
+            assert torch.equal(model(item_seq), model.encode(item_seq) @ model.item_embedding.weight.T)
+
+    def test_every_weight_matrix_gets_glorot_uniform(self):
+        # every weight matrix, with Q, K, V as three separate d x d matrices
+        with patch("torch.nn.init.xavier_uniform_", wraps=torch.nn.init.xavier_uniform_) as glorot:
+            model = _small_model(num_blocks=2)
+        names = {id(param): name for name, param in model.named_parameters()}
+        initialised = sorted(names[id(call.args[0])] for call in glorot.call_args_list)
+        expected = sorted(["item_embedding.weight", "position_embedding.weight"] + [
+            f"blocks.{b}.{layer}.weight" for b in (0, 1)
+            for layer in ("attention.query", "attention.key", "attention.value", "ffn.w1", "ffn.w2")])
+        assert initialised == expected
+
+    def test_biases_start_at_zero_layer_norm_at_one_and_the_padding_row_at_zero(self):
+        # distinct values of every 1-D parameter of a one-block model (TF defaults); the padding
+        # row is reset to 0 after Glorot
+        model = _small_model()
+        vectors = {name: param.unique().tolist() for name, param in model.named_parameters()
+                   if param.dim() == 1}
+        assert vectors == {
+            **{f"blocks.0.{layer}.bias": [0.0] for layer in (
+                "norm1", "attention.query", "attention.key", "attention.value", "norm2", "ffn.w1", "ffn.w2")},
+            "blocks.0.norm1.weight": [1.0], "blocks.0.norm2.weight": [1.0],
+            "final_norm.weight": [1.0], "final_norm.bias": [0.0],
+        }
+        assert model.item_embedding.weight[0].tolist() == [0.0, 0.0, 0.0, 0.0]
+
+    def test_queries_attend_to_earlier_real_keys_and_always_to_themselves(self):
+        # input [[0, 0, 3, 5]]; rows = queries, columns = keys
+        from modules.sasrec.model import attention_mask
+
+        assert attention_mask(torch.tensor([[0, 0, 3, 5]])).tolist() == [[[
+            [True, False, False, False],
+            [False, True, False, False],
+            [False, False, True, False],
+            [False, False, True, True],
+        ]]]
+
+    def test_padding_positions_have_zero_states_and_no_nan(self):
+        # input [[0, 0, 3]]; the final LayerNorm maps a zero state to its bias, 0
+        model = _small_model(max_seq_len=3).eval()
+        with torch.no_grad():
+            states = model.encode(torch.tensor([[0, 0, 3]]))
+        assert states[0, :2].tolist() == [[0.0] * 4, [0.0] * 4]
+        assert bool(torch.isfinite(states[0, 2]).all())
+
+    def test_a_block_has_no_output_projection(self):
+        # paper Eq. 3: only W^Q, W^K, W^V
+        from modules.sasrec.model import SASRecBlock
+
+        names = sorted(name for name, _ in SASRecBlock(4, 1, 0.0).named_parameters())
+        assert names == sorted(f"{layer}.{kind}" for kind in ("weight", "bias") for layer in (
+            "norm1", "attention.query", "attention.key", "attention.value", "norm2", "ffn.w1", "ffn.w2"))
 
 
 # ---------------------------------------------------------------------------

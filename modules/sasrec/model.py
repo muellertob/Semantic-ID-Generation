@@ -7,6 +7,8 @@ Implementation of the paper architecture:
 - Shared item embedding for prediction (Eq. 6)
 - BCE loss with per-position negative sampling
 """
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -56,30 +58,64 @@ class PointWiseFFN(nn.Module):
         return self.w2(self.dropout(F.relu(self.w1(x))))
 
 
+class SelfAttention(nn.Module):
+    """Self-attention of Eq. 3: Q, K, V from three d x d layers with bias, no output projection."""
+
+    def __init__(self, hidden_dim: int, num_heads: int, dropout: float):
+        super().__init__()
+        self.num_heads = num_heads
+        self.dropout = dropout
+        self.query = nn.Linear(hidden_dim, hidden_dim)
+        self.key = nn.Linear(hidden_dim, hidden_dim)
+        self.value = nn.Linear(hidden_dim, hidden_dim)
+
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        """x: [B, L, d]; attn_mask: [B, 1, L, L], True = query may attend to key."""
+        B, L, d = x.shape
+
+        def heads(t):
+            return t.view(B, L, self.num_heads, d // self.num_heads).transpose(1, 2)
+
+        out = F.scaled_dot_product_attention(
+            heads(self.query(x)), heads(self.key(x)), heads(self.value(x)),
+            attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0.0)
+        return out.transpose(1, 2).reshape(B, L, d)
+
+
 class SASRecBlock(nn.Module):
     """Single self-attention block with pre-norm residual pattern."""
 
     def __init__(self, hidden_dim: int, num_heads: int, dropout: float):
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_dim)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=hidden_dim,
-            num_heads=num_heads,
-            dropout=dropout,
-            batch_first=True,
-        )
+        self.attention = SelfAttention(hidden_dim, num_heads, dropout)
         self.dropout1 = nn.Dropout(dropout)
         self.norm2 = nn.LayerNorm(hidden_dim)
         self.ffn = PointWiseFFN(hidden_dim, dropout)
         self.dropout2 = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
-        normed = self.norm1(x)
-        attn_out, _ = self.attn(normed, normed, normed, attn_mask=attn_mask)
-        x = x + self.dropout1(attn_out)
-        normed = self.norm2(x)
-        x = x + self.dropout2(self.ffn(normed))
+        x = x + self.dropout1(self.attention(self.norm1(x), attn_mask))
+        x = x + self.dropout2(self.ffn(self.norm2(x)))
         return x
+
+
+def real_positions(item_seq: torch.Tensor) -> torch.Tensor:
+    """[B, L] bool, True where item_seq holds an item (ID 0 is padding)."""
+    return item_seq != 0
+
+
+def attention_mask(item_seq: torch.Tensor) -> torch.Tensor:
+    """
+    [B, 1, L, L] bool, True where query i may attend to key j: j <= i and j is no padding.
+    Each position also attends to itself, so no row is empty (an empty row can give NaN);
+    padding outputs are zeroed afterwards.
+    """
+    L = item_seq.shape[1]
+    causal = torch.ones(L, L, dtype=torch.bool, device=item_seq.device).tril()
+    real_keys = real_positions(item_seq)[:, None, :]  # [B, 1, L]
+    itself = torch.eye(L, dtype=torch.bool, device=item_seq.device)
+    return ((causal & real_keys) | itself).unsqueeze(1)
 
 
 class SASRec(nn.Module):
@@ -116,6 +152,23 @@ class SASRec(nn.Module):
 
         # final LayerNorm after last block
         self.final_norm = nn.LayerNorm(hidden_dim)
+        self._init_weights()
+
+    def _init_weights(self):
+        """TF's default, as the official code sets none: Glorot uniform weights, zero biases."""
+        for module in self.modules():
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                nn.init.xavier_uniform_(module.weight)
+            if isinstance(module, nn.Linear):
+                nn.init.zeros_(module.bias)
+        with torch.no_grad():
+            self.item_embedding.weight[0].zero_()
+
+    def embed(self, item_seq: torch.Tensor) -> torch.Tensor:
+        """Item embedding * sqrt(d) + position embedding (unscaled, as in the official code)."""
+        positions = torch.arange(item_seq.shape[1], device=item_seq.device)
+        x = self.item_embedding(item_seq) * math.sqrt(self.hidden_dim) + self.position_embedding(positions)
+        return self.emb_dropout(x) * real_positions(item_seq).unsqueeze(-1)
 
     def encode(self, item_seq: torch.Tensor) -> torch.Tensor:
         """
@@ -125,26 +178,13 @@ class SASRec(nn.Module):
         Returns:
             x: [B, max_len, hidden_dim] hidden states at each position
         """
-        B, L = item_seq.shape
-        device = item_seq.device
-
-        # causal mask [L, L]: -inf for future positions, 0 elsewhere
-        causal_mask = torch.triu(torch.ones(L, L, device=device), diagonal=1)
-        causal_mask = causal_mask.masked_fill(causal_mask.bool(), float('-inf'))
-
-        # padding mask [B, L, 1]: 1 for real tokens, 0 for padding
-        pad_mask = (item_seq != 0).float().unsqueeze(-1)
-
-        # embedding
-        positions = torch.arange(L, device=device).unsqueeze(0).expand(B, -1)
-        x = self.item_embedding(item_seq) + self.position_embedding(positions)
-        x = self.emb_dropout(x)
-        x = x * pad_mask  # zero out padding before first block
+        mask = attention_mask(item_seq)
+        pad_mask = real_positions(item_seq).unsqueeze(-1)  # [B, L, 1]
+        x = self.embed(item_seq)
 
         # apply self-attention blocks, re-zeroing padding after each
         for block in self.blocks:
-            x = block(x, attn_mask=causal_mask)
-            x = x * pad_mask
+            x = block(x, attn_mask=mask) * pad_mask
 
         return self.final_norm(x)
 
