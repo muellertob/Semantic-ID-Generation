@@ -4,7 +4,7 @@ The search spaces of the protocol as code: per space one dict of values.
 A tuple (low, high) is a log-uniform float, a list a categorical. Categorical values are strings where the config
 value is a list or a model size (LEVELS, SIZES), because Optuna warns for list choices with persistent storage.
 The reference dicts are the search-config defaults as Optuna params; RQ-KMeans has no reference, its grid holds
-the default.
+the default. The SASRec baseline has one space (phase S), all of it numeric, see _sasrec.
 """
 import dataclasses
 from typing import Callable
@@ -21,12 +21,15 @@ FSQ = {"levels": list(LEVELS), "lr": (1e-4, 1e-2), "loss": ["l1", "mse"]}
 RFSQ = {"levels": list(LEVELS), "dropout": [0.0, 0.5, 1.0], "lr": (1e-4, 1e-2), "loss": ["l1", "mse"]}
 RQKMEANS = {"input": ["l2", "center_l2"], "normalize_residuals": [True, False]}
 RECOMMENDER = {"lr": (1e-4, 3e-3), "dropout": [0.1, 0.2, 0.3], "weight_decay": (1e-6, 1e-1), "size": list(SIZES)}
+SASREC_NAME = "sasrec"  # the SASRec baseline, passed where a SID study names its quantizer
 
 _REFERENCES = {
     "rqvae": {"lr": 1e-2, "beta": 0.25, "latent": 32},
     "fsq": {"levels": "8-6-6", "lr": 1e-3, "loss": "l1"},
     "rfsq": {"levels": "8-6-6", "dropout": 0.5, "lr": 1e-3, "loss": "l1"},
     "recommender": {"lr": 5e-4, "dropout": 0.1, "weight_decay": 1e-6, "size": "S"},
+    # nearest to the paper's model (Kang & McAuley 2018, p.7): d 50 -> 2^6, 2 blocks, 1 head, dropout 0.5
+    SASREC_NAME: {"lr": 1e-3, "dropout": 0.5, "log2_hidden": 6, "blocks": 2, "log2_heads": 0},
 }
 
 
@@ -77,11 +80,29 @@ def _recommender(trial: optuna.Trial) -> Overrides:
                           "seq2seq.d_ff": SIZES[p["size"]]["d_ff"], "seq2seq.num_heads": SIZES[p["size"]]["num_heads"]})
 
 
+def _sasrec(trial: optuna.Trial) -> Overrides:
+    """
+    The model sizes of Time to Split (Gusak et al. 2025, p.5: hidden 32-256, 1-3 blocks, 1-4 heads), dropout from 0,
+    and lr one decade around the paper's 1e-3. Numeric, so TPE knows the order; widths as powers of two, so the heads
+    always divide the hidden size.
+    """
+    return Overrides({}, {
+        "sasrec.learning_rate": trial.suggest_float("lr", 1e-4, 1e-2, log=True),
+        "sasrec.dropout": round(trial.suggest_float("dropout", 0.0, 0.5, step=0.1), 1),  # 0.30000000000000004 -> 0.3
+        "sasrec.hidden_dim": 2 ** trial.suggest_int("log2_hidden", 5, 8),
+        "sasrec.num_blocks": trial.suggest_int("blocks", 1, 3),
+        "sasrec.num_heads": 2 ** trial.suggest_int("log2_heads", 0, 2)})
+
+
 _PHASE_A = {"rqvae": _rqvae, "fsq": _fsq, "rfsq": _rfsq, "rqkmeans": _rqkmeans}
 
 
 def _key(phase: str, quantizer: str) -> str:
     """The study's space name; confirm and final jobs replay a trial's overrides, so they have no space."""
+    if (quantizer == SASREC_NAME) != (phase == "S"):
+        raise ValueError(f"phase S is the SASRec baseline's only phase, got phase {phase!r} for {quantizer!r}")
+    if quantizer == SASREC_NAME:
+        return SASREC_NAME
     if quantizer not in _PHASE_A:
         raise ValueError(f"unknown quantizer {quantizer!r}")
     if phase not in ("A", "B"):
@@ -91,7 +112,7 @@ def _key(phase: str, quantizer: str) -> str:
 
 def space(phase: str, quantizer: str) -> Callable[[optuna.Trial], Overrides]:
     key = _key(phase, quantizer)
-    return _recommender if key == "recommender" else _PHASE_A[key]
+    return {"recommender": _recommender, SASREC_NAME: _sasrec}.get(key) or _PHASE_A[key]
 
 
 def reference(phase: str, quantizer: str) -> dict | None:

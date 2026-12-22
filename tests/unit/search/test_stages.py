@@ -2,7 +2,7 @@
 Tests for search/stages.py: each stage config is its parts plus the spec's overrides plus the driver keys, the stages
 read the right SIDs; run_trial reports each validation value to the trial and returns the best one. The stage
 functions are mocked (the recommender's mock writes its meta file, as the real one does); search trials are trials
-of an in-memory study, reruns FixedTrials.
+of an in-memory study, reruns FixedTrials. The SASRec baseline runs on the repo's search configs.
 """
 import dataclasses
 import json
@@ -133,13 +133,24 @@ def test_rqvae_trial_on_kuairec_gets_the_kuairec_parts():
          SEARCH / "recommender/kuairec.yaml"])
 
 
-@pytest.mark.parametrize("dataset, quantizer", PAIRS + KUAIREC_PAIRS)
+DATASETS = ("toys", "music4all_onion", "kuairec")
+SASREC_PAIRS = [(dataset, "sasrec") for dataset in DATASETS]
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_sasrec_trial_gets_the_shared_parts_its_own_recommender_part_and_no_quantizer_part(dataset):
+    # no TIGER or dataset recommender part, so no seq2seq keys reach the SASRec config
+    assert stages.config_parts(dataset, "sasrec") == (
+        [], [SEARCH / "general.yaml", SEARCH / f"data/{dataset}.yaml", SEARCH / "recommender/sasrec.yaml"])
+
+
+@pytest.mark.parametrize("dataset, quantizer", PAIRS + KUAIREC_PAIRS + SASREC_PAIRS)
 def test_every_config_part_exists(dataset, quantizer):
     quantizer_parts, recommender_parts = stages.config_parts(dataset, quantizer)
     assert [part for part in quantizer_parts + recommender_parts if not part.is_file()] == []
 
 
-@pytest.mark.parametrize("dataset, quantizer", [("toys", "sasrec"), ("beauty", "rqvae")])
+@pytest.mark.parametrize("dataset, quantizer", [("toys", "opq"), ("beauty", "rqvae"), ("beauty", "sasrec")])
 def test_unknown_dataset_or_quantizer_is_rejected(dataset, quantizer):
     with pytest.raises(ValueError) as excinfo:
         stages.config_parts(dataset, quantizer)
@@ -698,3 +709,116 @@ def test_kuairec_recommender_config_is_onions_up_to_dataset_budget_and_wandb_pro
         ("seq2seq", "num_epochs"): (1961, 3572),
         ("seq2seq", "eval_delay_epochs"): (200, 365),
         ("general", "wandb_project_recommender"): ("mt-onion-recommender", "mt-kuairec-recommender")}
+
+
+# ---- the SASRec baseline (the repo's search configs; training and testing mocked) ------------------------------
+
+SASREC_SPEC = stages.TrialSpec(dataset="toys", quantizer="sasrec", phase="S", quantizer_overrides={},
+                               recommender_overrides={"sasrec.hidden_dim": 128}, seed=7, semids_from=None,
+                               run_test=False)
+# The SID models' epochs on each dataset (config/search/recommender/<dataset>.yaml), 100k steps there
+SID_EPOCHS = {"toys": 1471, "music4all_onion": 1961, "kuairec": 3572}
+
+
+@pytest.fixture
+def sasrec_mocks(tmp_path):
+    """Mocks the SASRec and seq2seq trainers and the SASRec tester; returns (folder, mocks)."""
+    folder = tmp_path / "S-sasrec" / "trial_0003"
+    with patch.object(stages.train_sasrec, "run_training", side_effect=_writes_recommender_meta) as train, \
+            patch.object(stages.train_seq2seq, "run_training") as seq2seq, \
+            patch.object(stages.test_sasrec, "run_testing") as test:
+        yield folder, {"train": train, "seq2seq": seq2seq, "test": test}
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_no_sasrec_config_part_sets_a_driver_key_or_the_epochs(dataset, tmp_path):
+    # the driver sets these; a value in a part would be a second place for the budget
+    keys = _leaf_keys(_merged(stages.config_parts(dataset, "sasrec")[1], tmp_path))
+    assert [key for key in keys if key in (*stages.DRIVER_KEYS, "sasrec.num_epochs")] == []
+
+
+def test_sasrec_config_is_its_parts_plus_epochs_overrides_and_driver_keys(sasrec_mocks, tmp_path):
+    # | key                    | value                                                               |
+    # |------------------------|---------------------------------------------------------------------|
+    # | sasrec.*               | config/search/recommender/sasrec.yaml (the paper's optimizer values) |
+    # | sasrec.hidden_dim      | 128 (override; the part's 64 is the search's reference point)        |
+    # | sasrec.num_epochs      | 1471 (Toys' SID epochs; no part sets it)                             |
+    # | general.* (driver)     | as for TIGER, without the SID vocabulary and levels                  |
+    folder, _ = sasrec_mocks
+    shared = _merged([SEARCH / "general.yaml", SEARCH / "data/toys.yaml"], tmp_path)
+    expected = {
+        "data": shared["data"],
+        "sasrec": {"hidden_dim": 128, "num_blocks": 2, "num_heads": 1, "dropout": 0.5, "learning_rate": 0.001,
+                   "batch_size": 128, "max_history_len": 20, "eval_epoch_interval": 5, "checkpoint_metric": {"metric": "ndcg", "k": 10},
+                   "num_workers": 4, "num_epochs": 1471},
+        "general": {**shared["general"], "save_model": False, "seed": 7,
+                    "meta_json": f"{folder}/meta/recommender.json", "run_name": "recommender",
+                    "recommender_model_dir": f"{folder}/checkpoints", "wandb_dir": f"{folder}/wandb",
+                    "wandb_project": "sid-search-toys-recommender", "wandb_group": "S-sasrec",
+                    "wandb_run_name": "S-sasrec-trial_0003", "wandb_tags": ["S", "sasrec"]},
+    }
+    assert _load(stages.recommender_config(SASREC_SPEC, folder)) == expected
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_sasrec_sees_the_input_window_of_the_sid_models(dataset, tmp_path):
+    # both read <section>.max_history_len; a window changed in one part only would make them differ
+    sid = _merged(stages.config_parts(dataset, "rqvae")[1], tmp_path)
+    sasrec = _merged(stages.config_parts(dataset, "sasrec")[1], tmp_path)
+    assert sasrec["sasrec"]["max_history_len"] == sid["seq2seq"]["max_history_len"]
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_sasrec_trains_the_sid_models_epochs_of_its_dataset(sasrec_mocks, dataset):
+    # one epoch is one draw per training user in both, so SASRec sees as many examples as a SID model
+    folder, _ = sasrec_mocks
+    spec = dataclasses.replace(SASREC_SPEC, dataset=dataset)
+    assert _load(stages.recommender_config(spec, folder))["sasrec"]["num_epochs"] == SID_EPOCHS[dataset]
+
+
+def test_the_epochs_of_a_sasrec_final_override_the_search_epochs(sasrec_mocks):
+    # the driver doubles them for a final run (2942 = 2 x 1471), as for the SID models
+    folder, _ = sasrec_mocks
+    spec = dataclasses.replace(SASREC_SPEC, phase="final", recommender_overrides={"sasrec.num_epochs": 2942})
+    assert _load(stages.recommender_config(spec, folder))["sasrec"]["num_epochs"] == 2942
+
+
+def test_sasrec_trains_on_item_ids_with_the_callback(sasrec_mocks):
+    # no SIDs: the SASRec trainer gets the config only
+    folder, mocks = sasrec_mocks
+    stages.recommender(SASREC_SPEC, folder, stages.recommender_config(SASREC_SPEC, folder), _on_validation)
+    assert mocks["train"].call_args_list == [call(str(folder / "configs" / "recommender.yaml"),
+                                                  on_validation=_on_validation)]
+    mocks["seq2seq"].assert_not_called()
+
+
+def test_a_sasrec_final_is_tested_with_the_trained_config_and_its_own_meta_file(sasrec_mocks):
+    # aggregate.py reads meta/test.json
+    folder, mocks = sasrec_mocks
+    spec = dataclasses.replace(SASREC_SPEC, run_test=True)
+    config = stages.recommender_config(spec, folder)
+    stages.test(spec, folder, stages.recommender(spec, folder, config, _on_validation))
+    assert mocks["test"].call_args_list == [call(str(folder / "configs" / "test.yaml"),
+                                                 f"{folder}/checkpoints/recommender_best.pt")]
+    assert _load(folder / "configs" / "test.yaml") == \
+        {**_load(config), "general": {**_load(config)["general"], "meta_json": f"{folder}/meta/test.json"}}
+
+
+@pytest.fixture
+def sasrec_trial_mocks(monkeypatch):
+    """Mocks the stages except recommender_config, which resolves the real SASRec config; the recommender sends CURVE."""
+    found = {"quantizer": Mock(), "recommender": Mock(side_effect=_recommender_sending(CURVE)), "test": Mock()}
+    for name, mock in found.items():
+        monkeypatch.setattr(stages, name, mock)
+    return found
+
+
+def test_a_sasrec_trial_is_worth_its_best_validation_value(sasrec_trial_mocks, tmp_path, study):
+    # the SASRec config has no seq2seq section, so a metric read from there would fail
+    assert stages.run_trial(SASREC_SPEC, tmp_path / "S-sasrec" / "trial_0003", study.ask()) == 0.45
+
+
+def test_a_sasrec_trial_fits_no_quantizer(sasrec_trial_mocks, tmp_path, study):
+    stages.run_trial(SASREC_SPEC, tmp_path / "S-sasrec" / "trial_0003", study.ask())
+    sasrec_trial_mocks["quantizer"].assert_not_called()
+

@@ -1,14 +1,15 @@
 """
 Tests for search/spaces.py: each space maps a trial's parameters to the config overrides of its stage, the
 distributions are the protocol's, the references are the search-config defaults and lie in their spaces, the
-RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key.
+RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key. The SASRec
+baseline's space (phase S) is one more TPE study.
 """
 import warnings
 
 import optuna
 import pytest
 from omegaconf import OmegaConf
-from optuna.distributions import CategoricalDistribution, FloatDistribution
+from optuna.distributions import CategoricalDistribution, FloatDistribution, IntDistribution
 from optuna.trial import FixedTrial
 
 from data.loader import INPUT_NORMALIZATIONS
@@ -19,14 +20,18 @@ from search.stages import DRIVER_KEYS, config_parts
 
 DATASETS = ("toys", "music4all_onion", "kuairec")
 QUANTIZERS = ("rqvae", "rqkmeans", "fsq", "rfsq")
-# the five spaces as (phase, quantizer); Phase B is the same for every quantizer
-TPE_STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("B", "rqvae")]
-INVALID_STUDIES = [("confirm", "rqvae"), ("final", "fsq"), ("A", "sasrec")]
+# the six spaces as (phase, quantizer); Phase B is the same for every quantizer
+TPE_STUDIES = [("A", "rqvae"), ("A", "fsq"), ("A", "rfsq"), ("B", "rqvae"), ("S", "sasrec")]
+# phase S belongs to SASRec alone, and SASRec has no other phase
+INVALID_STUDIES = [("confirm", "rqvae"), ("final", "fsq"), ("A", "sasrec"), ("B", "sasrec"), ("S", "rqvae"),
+                   ("S", "opq")]
 
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
 FSQ_REFERENCE = {"levels": "8-6-6", "lr": 1e-3, "loss": "l1"}
 RFSQ_REFERENCE = {"levels": "8-6-6", "dropout": 0.5, "lr": 1e-3, "loss": "l1"}
 RECOMMENDER_REFERENCE = {"lr": 5e-4, "dropout": 0.1, "weight_decay": 1e-6, "size": "S"}
+# the paper's d 50 is no power of two; 2^6 = 64 is the nearest (Kang & McAuley 2018, p.7)
+SASREC_REFERENCE = {"lr": 1e-3, "dropout": 0.5, "log2_hidden": 6, "blocks": 2, "log2_heads": 0}
 GRID_POINTS = [{"input": "l2", "normalize_residuals": True}, {"input": "l2", "normalize_residuals": False},
                {"input": "center_l2", "normalize_residuals": True},
                {"input": "center_l2", "normalize_residuals": False}]
@@ -34,9 +39,10 @@ GRID_POINTS = [{"input": "l2", "normalize_residuals": True}, {"input": "l2", "no
 OTHER_POINTS = [(("A", "rqvae"), {"lr": 3e-3, "beta": 2.0, "latent": 64}),
                 (("A", "fsq"), {"levels": "2x8", "lr": 1e-4, "loss": "mse"}),
                 (("A", "rfsq"), {"levels": "2x8", "dropout": 0.0, "lr": 1e-2, "loss": "mse"}),
-                (("B", "rqvae"), {"lr": 3e-3, "dropout": 0.3, "weight_decay": 1e-1, "size": "M"})]
+                (("B", "rqvae"), {"lr": 3e-3, "dropout": 0.3, "weight_decay": 1e-1, "size": "M"}),
+                (("S", "sasrec"), {"lr": 1e-2, "dropout": 0.0, "log2_hidden": 8, "blocks": 3, "log2_heads": 2})]
 REFERENCES = {("A", "rqvae"): RQVAE_REFERENCE, ("A", "fsq"): FSQ_REFERENCE, ("A", "rfsq"): RFSQ_REFERENCE,
-              ("B", "rqvae"): RECOMMENDER_REFERENCE}
+              ("B", "rqvae"): RECOMMENDER_REFERENCE, ("S", "sasrec"): SASREC_REFERENCE}
 # every point of every study: the references, the grid points and the other points
 ALL_POINTS = [(study, params) for study, params in REFERENCES.items()] \
     + [(("A", "rqkmeans"), point) for point in GRID_POINTS] + OTHER_POINTS
@@ -66,6 +72,14 @@ def test_rfsq_latent_dimension_is_the_number_of_channels_of_the_levels():
 def test_rqkmeans_space_sets_input_normalization_and_residual_normalization():
     assert overrides_of(("A", "rqkmeans"), {"input": "l2", "normalize_residuals": False}) == Overrides(
         quantizer={"data.input_normalization": "l2", "model.normalize_residuals": False}, recommender={})
+
+
+def test_sasrec_space_maps_the_exponents_to_widths_and_sets_no_quantizer():
+    # 2^7 = 128 hidden, 2^2 = 4 heads; Optuna's third step is 0.30000000000000004, the config gets 0.3
+    params = {"lr": 0.002, "dropout": 0.30000000000000004, "log2_hidden": 7, "blocks": 3, "log2_heads": 2}
+    assert overrides_of(("S", "sasrec"), params) == Overrides(
+        quantizer={}, recommender={"sasrec.learning_rate": 0.002, "sasrec.dropout": 0.3, "sasrec.hidden_dim": 128,
+                                   "sasrec.num_blocks": 3, "sasrec.num_heads": 4})
 
 
 # M doubles every width of S (TIGER's model): d_model, d_ff and the attention's heads at d_kv 64
@@ -99,6 +113,10 @@ EXPECTED_DISTRIBUTIONS = [
                       "dropout": CategoricalDistribution([0.1, 0.2, 0.3]),
                       "weight_decay": FloatDistribution(1e-6, 1e-1, log=True),
                       "size": CategoricalDistribution(["S", "M"])}),
+    # hidden 32-256 and 1-4 heads as exponents of two; every parameter ordered, none categorical
+    (("S", "sasrec"), {"lr": FloatDistribution(1e-4, 1e-2, log=True), "dropout": FloatDistribution(0.0, 0.5, step=0.1),
+                       "log2_hidden": IntDistribution(5, 8), "blocks": IntDistribution(1, 3),
+                       "log2_heads": IntDistribution(0, 2)}),
 ]
 
 
@@ -122,7 +140,7 @@ def test_phase_b_uses_the_recommender_space_for_every_quantizer(quantizer):
 
 @pytest.mark.parametrize("function", [space, reference, grid])
 @pytest.mark.parametrize("phase, quantizer", INVALID_STUDIES)
-def test_a_study_other_than_phase_a_or_b_of_a_known_quantizer_is_rejected(function, phase, quantizer):
+def test_a_phase_the_model_does_not_have_is_rejected(function, phase, quantizer):
     with pytest.raises(ValueError):
         function(phase, quantizer)
 
@@ -148,7 +166,7 @@ def test_the_reference_is_a_fresh_copy(study):
 @pytest.mark.parametrize("study", TPE_STUDIES)
 def test_the_reference_overrides_equal_the_search_config_defaults(dataset, study, tmp_path):
     overrides = overrides_of(study, reference(*study))
-    stage = 1 if study[0] == "B" else 0
+    stage = 0 if study[0] == "A" else 1
     values = overrides.recommender if stage else overrides.quantizer
     merged = OmegaConf.load(write_resolved_config(config_parts(dataset, study[1])[stage], {}, tmp_path / "c.yaml"))
     config = OmegaConf.to_container(merged)
@@ -209,10 +227,12 @@ def test_every_override_key_exists_in_the_search_configs(dataset, study, params,
 def test_spaces_never_set_what_the_driver_sets(study, params):
     overrides = overrides_of(study, params)
     keys = [*overrides.quantizer, *overrides.recommender]
-    metric = "seq2seq.checkpoint_metric"
+    # SASRec's epochs are set by the driver too (the SID budget); the metrics select the checkpoint
+    driver = (*DRIVER_KEYS, "sasrec.num_epochs")
+    metrics = ("seq2seq.checkpoint_metric", "sasrec.checkpoint_metric")
     # the metric itself, a key below it, or a section above it that would replace it
-    assert [k for k in keys if k in DRIVER_KEYS or k == metric or k.startswith(f"{metric}.")
-            or metric.startswith(f"{k}.")] == []
+    assert [k for k in keys if k in driver or any(k == m or k.startswith(f"{m}.") or m.startswith(f"{k}.")
+                                                  for m in metrics)] == []
 
 
 def test_every_rqkmeans_input_choice_is_an_input_normalization_the_loader_accepts():

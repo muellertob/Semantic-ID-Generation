@@ -3,6 +3,7 @@ Hyperparameter search with Optuna: one study per dataset, phase and quantizer; t
 
 init creates a study and its first trials, before any worker loads it; work runs its trials, one process per GPU slot.
 confirm reruns a trial with another seed, final a Phase B trial on a new fit; neither is stored in a study.
+The SASRec baseline (quantizer sasrec) has one phase, S, in place of A and B; its final run reruns an S trial.
 """
 import argparse
 import itertools
@@ -18,16 +19,15 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.study import MaxTrialsCallback
 from optuna.trial import FixedTrial, FrozenTrial, TrialState, create_trial
-from omegaconf import OmegaConf
 
 from search import spaces, stages
 
 REPO = Path(__file__).resolve().parent
 ROOT = REPO.parent / "search"
 SEED = 42  # every search trial, so Phase B trial 0 is a Phase A trial with the seed of the others
-TRIALS = {"A": 30, "B": 20}  # complete or pruned trials per study
+TRIALS = {"A": 30, "B": 20, "S": 50}  # complete or pruned trials per study; S, SASRec's, is A + B of a SID model
 MAX_FAILS = 3
-FINAL_EPOCHS_FACTOR = 2  # final runs train 200k steps, twice the search's
+FINAL_EPOCHS_FACTOR = 2  # final runs train twice the search's epochs (SID models: 200k steps)
 
 
 def storage(root: str | Path, dataset: str) -> JournalStorage:
@@ -41,10 +41,10 @@ def trial_folder(root: str | Path, dataset: str, study_name: str, number: int, s
 
 
 def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: int | None = None) -> optuna.Study:
-    """Create the study; Phase A enqueues its reference or grid, Phase B adds Phase A trial `a_trial` as trial 0."""
+    """Create the study; Phase A and S enqueue their reference or grid, Phase B adds Phase A trial `a_trial`."""
     stages.config_parts(dataset, quantizer)  # ValueError without search configs
     if (phase == "B") != (a_trial is not None):
-        raise ValueError("Phase B needs a_trial, Phase A takes none")
+        raise ValueError("Phase B needs a_trial, Phase A and S take none")
     grid = spaces.grid(phase, quantizer)  # ValueError for another phase
     (Path(root) / dataset).mkdir(parents=True, exist_ok=True)
     if phase == "B":
@@ -57,7 +57,7 @@ def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: in
         first = create_trial(params=fixed.params, distributions=fixed.distributions, value=source.value)
     study = optuna.create_study(storage=storage(root, dataset), study_name=f"{phase}-{quantizer}",
                                 direction="maximize")
-    if phase == "A":
+    if phase != "B":
         points = [dict(zip(grid, point)) for point in itertools.product(*grid.values())] if grid \
             else [spaces.reference(phase, quantizer)]
         for params in points:
@@ -110,23 +110,37 @@ def confirm(root: str | Path, dataset: str, phase: str, quantizer: str, number: 
 
 
 def final(root: str | Path, dataset: str, quantizer: str, number: int, seed: int) -> float:
-    """Final run with `seed`: Phase B trial `number` on a new fit of its Phase A trial, 200k steps, tested."""
+    """Final run with `seed`: Phase B trial `number` on a new fit of its Phase A trial (SASRec: S trial), 2 x epochs, tested."""
     _clean_commit()
+    if quantizer == spaces.SASREC_NAME:
+        return _final_sasrec(root, dataset, number, seed)
     b_study = optuna.load_study(study_name=f"B-{quantizer}", storage=storage(root, dataset))
     a_study = optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset))
     # one FixedTrial per space: both name their learning rate "lr", and a FixedTrial returns a name's first value
     a_fixed = FixedTrial(_complete_trial(a_study, b_study.user_attrs["a_trial"]).params)
     b_fixed = FixedTrial(_complete_trial(b_study, number).params)
-    _, parts = stages.config_parts(dataset, quantizer)
-    epochs = OmegaConf.merge(*[OmegaConf.load(part) for part in parts]).seq2seq.num_epochs
     recommender = {**spaces.space("B", quantizer)(b_fixed).recommender,
-                   "seq2seq.num_epochs": FINAL_EPOCHS_FACTOR * epochs}
+                   "seq2seq.num_epochs": FINAL_EPOCHS_FACTOR * stages.search_epochs(dataset)}
     spec = stages.TrialSpec(dataset=dataset, quantizer=quantizer, phase="final",
                             quantizer_overrides=spaces.space("A", quantizer)(a_fixed).quantizer,
                             recommender_overrides=recommender, seed=seed, semids_from=None, run_test=True)
+    return stages.run_trial(spec, _final_folder(root, dataset, quantizer, number, seed), b_fixed)
+
+
+def _final_sasrec(root: str | Path, dataset: str, number: int, seed: int) -> float:
+    """The SASRec final: phase S trial `number` with `seed`, twice the search's epochs, tested."""
+    study = optuna.load_study(study_name=f"S-{spaces.SASREC_NAME}", storage=storage(root, dataset))
+    fixed = FixedTrial(_complete_trial(study, number).params)
+    recommender = {**spaces.space("S", spaces.SASREC_NAME)(fixed).recommender,
+                   "sasrec.num_epochs": FINAL_EPOCHS_FACTOR * stages.search_epochs(dataset)}
+    spec = stages.TrialSpec(dataset=dataset, quantizer=spaces.SASREC_NAME, phase="final", quantizer_overrides={},
+                            recommender_overrides=recommender, seed=seed, semids_from=None, run_test=True)
+    return stages.run_trial(spec, _final_folder(root, dataset, spaces.SASREC_NAME, number, seed), fixed)
+
+
+def _final_folder(root: str | Path, dataset: str, quantizer: str, number: int, seed: int) -> Path:
     # every final seed in the name, the search seed too
-    folder = Path(root) / dataset / f"final-{quantizer}" / f"trial_{number:04d}_seed{seed}"
-    return stages.run_trial(spec, folder, b_fixed)
+    return Path(root) / dataset / f"final-{quantizer}" / f"trial_{number:04d}_seed{seed}"
 
 
 def _complete_trial(study: optuna.Study, number: int) -> FrozenTrial:
@@ -139,8 +153,8 @@ def _complete_trial(study: optuna.Study, number: int) -> FrozenTrial:
 
 def _semids_from(root: str | Path, dataset: str, phase: str, quantizer: str, study: optuna.Study,
                  seed: int) -> str | None:
-    """Phase B trains on the SIDs of its Phase A trial's run with `seed`; Phase A fits its own."""
-    if phase == "A":
+    """Phase B trains on the SIDs of its Phase A trial's run with `seed`; Phase A fits its own, S needs none."""
+    if phase != "B":
         return None
     return str(trial_folder(root, dataset, f"A-{quantizer}", study.user_attrs["a_trial"], seed))
 
@@ -189,7 +203,7 @@ def main(argv: list[str] | None = None) -> None:
         command.add_argument("--root", type=Path, default=ROOT)
         command.add_argument("--dataset", required=True)
         if function is not final:
-            command.add_argument("--phase", choices=["A", "B"], required=True)
+            command.add_argument("--phase", choices=["A", "B", "S"], required=True)
         command.add_argument("--quantizer", required=True)
     commands.choices["init"].add_argument("--a-trial", type=int)
     for name in ("confirm", "final"):

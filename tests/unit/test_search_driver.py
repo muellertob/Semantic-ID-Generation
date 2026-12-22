@@ -20,6 +20,7 @@ from search_driver import confirm, final, init, work
 # the protocol's references (search_protocol.md), written out so a changed reference fails here
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
 RECOMMENDER_REFERENCE = {"lr": 5e-4, "dropout": 0.1, "weight_decay": 1e-6, "size": "S"}
+SASREC_REFERENCE = {"lr": 1e-3, "dropout": 0.5, "log2_hidden": 6, "blocks": 2, "log2_heads": 0}
 
 
 @pytest.fixture(autouse=True)
@@ -120,7 +121,7 @@ def test_the_studies_of_a_dataset_share_its_journal(tmp_path):
 
 @pytest.mark.parametrize("dataset, phase, a_trial, message", [
     ("toys", "B", None, "Phase B needs a_trial"),  # Phase B without its source
-    ("toys", "A", 3, "Phase A takes none"),  # Phase A fits its own quantizer
+    ("toys", "A", 3, "Phase A and S take none"),  # Phase A fits its own quantizer
     ("beauty", "A", None, "no search configs"),
 ])
 def test_a_study_whose_trials_could_not_run_is_refused_before_any_journal(tmp_path, dataset, phase, a_trial, message):
@@ -445,3 +446,83 @@ def test_a_dirty_tree_reruns_nothing(tmp_path, run_trial, git, rerun, number):
 
     assert str(raised.value) == f"uncommitted changes in {search_driver.REPO}:\n M search/stages.py"
     run_trial.assert_not_called()
+
+
+# ---- the SASRec baseline: phase S ----------------------------------------------------------------------------
+
+SASREC_TRIAL = {"lr": 2e-3, "dropout": 0.2, "log2_hidden": 7, "blocks": 3, "log2_heads": 2}
+SASREC_OVERRIDES = {"sasrec.learning_rate": 2e-3, "sasrec.dropout": 0.2, "sasrec.hidden_dim": 128,
+                    "sasrec.num_blocks": 3, "sasrec.num_heads": 4}
+
+
+def _sasrec_study(tmp_path):
+    """S-sasrec with its reference as trial 0 and SASREC_TRIAL as trial 1."""
+    study = init(tmp_path, "toys", "S", "sasrec")
+    _run(study, "S", "sasrec", 0.01)
+    study.enqueue_trial(SASREC_TRIAL)
+    _run(study, "S", "sasrec", 0.05)
+    return study
+
+
+def test_a_sasrec_study_starts_with_its_reference_in_the_datasets_journal(tmp_path):
+    study = init(tmp_path, "toys", "S", "sasrec")
+
+    loaded = optuna.load_study(study_name="S-sasrec", storage=_journal(tmp_path / "toys"))
+    assert [trial.state for trial in loaded.trials] == [TrialState.WAITING]
+    assert _run(study, "S", "sasrec", 0.05) == SASREC_REFERENCE
+
+
+def test_sasrec_gets_the_search_trials_of_a_sid_model():
+    # a SID model gets Phase A and Phase B; SASRec has only its recommender to tune
+    assert search_driver.TRIALS["S"] == search_driver.TRIALS["A"] + search_driver.TRIALS["B"] == 50
+
+
+def test_a_sasrec_trial_trains_the_trials_model_on_item_ids_with_the_search_seed(tmp_path, run_trial, git, cleaned,
+                                                                                 monkeypatch):
+    monkeypatch.setitem(search_driver.TRIALS, "S", 1)
+    init(tmp_path, "toys", "S", "sasrec")
+
+    work(tmp_path, "toys", "S", "sasrec")
+
+    [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
+    # trial 0 is the enqueued reference; 42 is the search seed; no SIDs to train on
+    assert spec == TrialSpec(dataset="toys", quantizer="sasrec", phase="S", quantizer_overrides={},
+                             recommender_overrides={"sasrec.learning_rate": 1e-3, "sasrec.dropout": 0.5,
+                                                    "sasrec.hidden_dim": 64, "sasrec.num_blocks": 2,
+                                                    "sasrec.num_heads": 1},
+                             seed=42, semids_from=None, run_test=False)
+    assert folder == tmp_path / "toys" / "S-sasrec" / "trial_0000"
+
+
+def test_a_sasrec_confirmation_reruns_the_trial_with_its_seed(tmp_path, run_trial, git):
+    _sasrec_study(tmp_path)
+
+    confirm(tmp_path, "toys", "S", "sasrec", 1, 7)
+
+    [(spec, folder, fixed)] = [call.args for call in run_trial.call_args_list]
+    assert spec == TrialSpec(dataset="toys", quantizer="sasrec", phase="confirm", quantizer_overrides={},
+                             recommender_overrides=SASREC_OVERRIDES, seed=7, semids_from=None, run_test=False)
+    assert folder == tmp_path / "toys" / "S-sasrec" / "trial_0001_seed7"
+    assert fixed.params == SASREC_TRIAL
+
+
+def test_a_sasrec_final_trains_the_trial_twice_as_long_and_tests_it(tmp_path, run_trial, git):
+    _sasrec_study(tmp_path)
+
+    final(tmp_path, "toys", "sasrec", 1, 7)
+
+    [(spec, folder, fixed)] = [call.args for call in run_trial.call_args_list]
+    # 2942 epochs = 2 x the 1471 of a Toys search trial, as for the SID finals
+    assert spec == TrialSpec(dataset="toys", quantizer="sasrec", phase="final", quantizer_overrides={},
+                             recommender_overrides={**SASREC_OVERRIDES, "sasrec.num_epochs": 2942},
+                             seed=7, semids_from=None, run_test=True)
+    assert folder == tmp_path / "toys" / "final-sasrec" / "trial_0001_seed7"
+    assert fixed.params == SASREC_TRIAL
+
+
+def test_a_sasrec_study_is_created_from_the_command_line(tmp_path):
+    search_driver.main(["init", "--root", str(tmp_path), "--dataset", "toys", "--phase", "S", "--quantizer", "sasrec"])
+
+    loaded = optuna.load_study(study_name="S-sasrec", storage=_journal(tmp_path / "toys"))
+    assert [trial.state for trial in loaded.trials] == [TrialState.WAITING]
+

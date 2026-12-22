@@ -1,0 +1,16 @@
+# The SASRec baseline: the paper's batch size (Kang & McAuley 2018, p.7), model, dropout and learning rate at the
+# search's reference point (search/spaces.py), the SID models' input window (tiger.yaml); the epochs are the SID
+# models' on the dataset, set by the driver (search/stages.py, search_epochs). train_sasrec does not compile (general.compile).
+sasrec:
+  hidden_dim: 64
+  num_blocks: 2
+  num_heads: 1
+  dropout: 0.5
+  learning_rate: 0.001
+  batch_size: 128
+  max_history_len: 20
+  eval_epoch_interval: 5
+  checkpoint_metric:
+    metric: ndcg                  # recall | ndcg
+    k: 10                         # 5 | 10
+  num_workers: 4
