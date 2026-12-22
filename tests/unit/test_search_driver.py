@@ -19,6 +19,8 @@ from search_driver import confirm, final, init, work
 # the protocol's references (search_protocol.md), written out so a changed reference fails here
 RQVAE_REFERENCE = {"lr": 1e-2, "beta": 0.25, "latent": 32}
 RECOMMENDER_REFERENCE = {"lr": 5e-4, "dropout": 0.1, "weight_decay": 1e-6, "size": "S"}
+# no reference: a second fixed start, since random trials rarely give size M a low lr, dropout and weight decay at once
+SIZE_M_START = {"lr": 3e-4, "dropout": 0.1, "weight_decay": 5e-5, "size": "M"}
 SASREC_REFERENCE = {"lr": 1e-3, "dropout": 0.5, "log2_hidden": 6, "blocks": 2, "log2_heads": 0}
 
 
@@ -68,14 +70,14 @@ def test_an_rqkmeans_phase_a_study_enqueues_its_grid(tmp_path):
     assert study.get_trials(states=(TrialState.WAITING,)) == []
 
 
-def test_a_phase_b_study_starts_with_the_reference_to_be_trained(tmp_path):
+def test_a_phase_b_study_starts_with_the_reference_and_a_size_m_model_to_be_trained(tmp_path):
     # the Phase A trial ran the same reference, but at a constant learning rate: its value 0.05 is not taken over
     _phase_a_with(tmp_path, (0.05, TrialState.COMPLETE))
 
     study = init(tmp_path, "toys", "B", "rqvae", a_trial=0)
 
-    assert [(trial.state, trial.value) for trial in study.trials] == [(TrialState.WAITING, None)]
-    assert _run(study, "B", "rqvae", 0.06) == RECOMMENDER_REFERENCE
+    assert [(trial.state, trial.value) for trial in study.trials] == [(TrialState.WAITING, None)] * 2
+    assert [_run(study, "B", "rqvae", 0.06) for _ in range(2)] == [RECOMMENDER_REFERENCE, SIZE_M_START]
 
 
 def test_a_phase_b_study_records_the_phase_a_trial_whose_sids_it_uses(tmp_path):
@@ -357,14 +359,15 @@ B_TRIAL = {"lr": 1e-3, "dropout": 0.2, "weight_decay": 1e-4, "size": "M"}
 def _studies(tmp_path, phase_b=False):
     """
     A-rqvae with A_TRIAL as trial 3 (trial 0 the reference, trials 1-2 sampled); with phase_b also B-rqvae from it,
-    B_TRIAL as trial 1 (trial 0 the reference).
+    B_TRIAL as trial 2 (trials 0-1 the start points).
     """
     study = _phase_a_with(tmp_path, *[(0.01, TrialState.COMPLETE)] * 3)
     study.enqueue_trial(A_TRIAL)
     _run(study, "A", "rqvae", 0.05)
     if phase_b:
         study = init(tmp_path, "toys", "B", "rqvae", a_trial=3)
-        _run(study, "B", "rqvae", 0.01)
+        for _ in range(2):
+            _run(study, "B", "rqvae", 0.01)
         study.enqueue_trial(B_TRIAL)
         _run(study, "B", "rqvae", 0.05)
     return study
@@ -394,7 +397,7 @@ def test_a_phase_b_confirmation_trains_on_the_sids_of_its_phase_a_trial_with_the
     _studies(tmp_path, phase_b=True)
     _sids(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7")
 
-    confirm(tmp_path, "toys", "B", "rqvae", 1, 7)
+    confirm(tmp_path, "toys", "B", "rqvae", 2, 7)
 
     [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
     # model size M: d_model 256, d_ff 2048, 12 heads
@@ -405,7 +408,7 @@ def test_a_phase_b_confirmation_trains_on_the_sids_of_its_phase_a_trial_with_the
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12},
         seed=7, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"),
         run_test=False)
-    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001_seed7"
+    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0002_seed7"
 
 
 # 42 is the search seed and a final seed: its folder names it too
@@ -414,7 +417,7 @@ def test_a_final_run_fits_the_phase_a_trial_anew_and_trains_the_phase_b_trial_tw
                                                                                             seed):
     _studies(tmp_path, phase_b=True)
 
-    final(tmp_path, "toys", "rqvae", 1, seed)
+    final(tmp_path, "toys", "rqvae", 2, seed)
 
     [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
     # each stage gets its own trial's lr (5e-3 and 1e-3); 2942 epochs = 2 x Toys' 1471 = 200k steps
@@ -426,7 +429,7 @@ def test_a_final_run_fits_the_phase_a_trial_anew_and_trains_the_phase_b_trial_tw
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12,
                                "seq2seq.num_epochs": 2942},
         seed=seed, semids_from=None, run_test=True)
-    assert folder == tmp_path / "toys" / "final-rqvae" / f"trial_0001_seed{seed}"
+    assert folder == tmp_path / "toys" / "final-rqvae" / f"trial_0002_seed{seed}"
 
 
 def test_a_phase_b_confirmation_without_the_sids_of_its_seed_creates_no_folder(tmp_path, run_trial, git):
@@ -434,7 +437,7 @@ def test_a_phase_b_confirmation_without_the_sids_of_its_seed_creates_no_folder(t
     _studies(tmp_path, phase_b=True)
 
     with pytest.raises(FileNotFoundError) as raised:
-        confirm(tmp_path, "toys", "B", "rqvae", 1, 7)
+        confirm(tmp_path, "toys", "B", "rqvae", 2, 7)
 
     assert str(raised.value) == (f"no SIDs in {tmp_path / 'toys' / 'A-rqvae' / 'trial_0003_seed7'}: "
                                  "confirm the Phase A trial with seed 7 first")
@@ -449,12 +452,12 @@ def _final(root, number):
     final(root, "toys", "rqvae", number, 1)
 
 
-# the told trial follows the fixture's: A trial 4 after A trials 0-3, B trial 2 after B trials 0-1
+# the told trial follows the fixture's: A trial 4 after A trials 0-3, B trial 3 after B trials 0-2
 @pytest.mark.parametrize("phase, report, state, number, rerun", [
     ("A", 0.04, TrialState.PRUNED, 4, _confirm_a),  # pruned after a report: Optuna stores 0.04 as its value
     ("A", None, TrialState.FAIL, 4, _confirm_a),  # a crash
     ("A", 0.04, TrialState.COMPLETE, -1, _confirm_a),  # complete, but -1 is no trial number
-    ("B", 0.04, TrialState.PRUNED, 2, _final),  # the B trial of a final run
+    ("B", 0.04, TrialState.PRUNED, 3, _final),  # the B trial of a final run
 ])
 def test_only_a_complete_trial_is_rerun(tmp_path, run_trial, git, phase, report, state, number, rerun):
     study = _studies(tmp_path, phase_b=phase == "B")
@@ -471,7 +474,7 @@ def test_only_a_complete_trial_is_rerun(tmp_path, run_trial, git, phase, report,
     run_trial.assert_not_called()
 
 
-@pytest.mark.parametrize("rerun, number", [(_confirm_a, 3), (_final, 1)])
+@pytest.mark.parametrize("rerun, number", [(_confirm_a, 3), (_final, 2)])
 def test_a_dirty_tree_reruns_nothing(tmp_path, run_trial, git, rerun, number):
     _studies(tmp_path, phase_b=True)
     git["status"] = " M search/stages.py"

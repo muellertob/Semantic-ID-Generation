@@ -41,7 +41,7 @@ def trial_folder(root: str | Path, dataset: str, study_name: str, number: int, s
 
 
 def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: int | None = None) -> optuna.Study:
-    """Create the study with its reference or grid enqueued; Phase B trains on the SIDs of Phase A trial `a_trial`."""
+    """Create the study with its start points or grid enqueued; Phase B trains on the SIDs of Phase A trial a_trial."""
     stages.config_parts(dataset, quantizer)  # ValueError without search configs
     if (phase == "B") != (a_trial is not None):
         raise ValueError("Phase B needs a_trial, Phase A and S take none")
@@ -55,7 +55,7 @@ def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: in
     if phase == "B":
         study.set_user_attr("a_trial", a_trial)
     points = [dict(zip(grid, point)) for point in itertools.product(*grid.values())] if grid \
-        else [spaces.reference(phase, quantizer)]
+        else spaces.start_points(phase, quantizer)
     for params in points:
         study.enqueue_trial(params)
     return study
