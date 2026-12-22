@@ -61,10 +61,17 @@ def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: in
     return study
 
 
-def work(root: str | Path, dataset: str, phase: str, quantizer: str) -> None:
-    """Run trials until the study has its budget; an RQ-KMeans Phase A worker runs one enqueued point."""
+def work(root: str | Path, dataset: str, phase: str, quantizer: str, trials: int | None = None) -> None:
+    """
+    Run trials until the study has its budget, at most `trials` of them, failed ones included; an RQ-KMeans Phase A
+    worker runs one enqueued point.
+    """
     commit = _clean_commit()
     study = optuna.load_study(study_name=f"{phase}-{quantizer}", storage=storage(root, dataset))
+    counted = (TrialState.COMPLETE, TrialState.PRUNED)
+    # MaxTrialsCallback only looks after a trial: a worker started on a full study would run one more
+    if len(study.get_trials(deepcopy=False, states=counted)) >= TRIALS[phase]:
+        raise ValueError(f"{study.study_name} of {dataset} already has its {TRIALS[phase]} trials")
     grid = spaces.grid(phase, quantizer) is not None
     # TPE would sample a fifth point from the four-point space, a duplicate; assumes one process per waiting point
     if grid and not study.get_trials(deepcopy=False, states=(TrialState.WAITING,)):
@@ -81,8 +88,8 @@ def work(root: str | Path, dataset: str, phase: str, quantizer: str) -> None:
                                 seed=SEED, semids_from=semids_from, run_test=False)
         return stages.run_trial(spec, trial_folder(root, dataset, study.study_name, trial.number), trial)
 
-    study.optimize(objective, n_trials=1 if grid else None, catch=(Exception,), gc_after_trial=True,
-                   callbacks=[MaxTrialsCallback(TRIALS[phase], states=(TrialState.COMPLETE, TrialState.PRUNED)),
+    study.optimize(objective, n_trials=1 if grid else trials, catch=(Exception,), gc_after_trial=True,
+                   callbacks=[MaxTrialsCallback(TRIALS[phase], states=counted),
                               StopAfterFails(MAX_FAILS), clean_up])
 
 
@@ -199,6 +206,7 @@ def main(argv: list[str] | None = None) -> None:
             command.add_argument("--phase", choices=["A", "B", "S"], required=True)
         command.add_argument("--quantizer", required=True)
     commands.choices["init"].add_argument("--a-trial", type=int)
+    commands.choices["work"].add_argument("--trials", type=int)
     for name in ("confirm", "final"):
         commands.choices[name].add_argument("--trial", dest="number", type=int, required=True)
         commands.choices[name].add_argument("--seed", type=int, required=True)

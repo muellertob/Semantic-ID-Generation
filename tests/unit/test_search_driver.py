@@ -165,8 +165,8 @@ def _states(study):
     return [trial.state for trial in study.trials]
 
 
-def _work(tmp_path, phase="A", quantizer="rqvae"):
-    work(tmp_path, "toys", phase, quantizer)
+def _work(tmp_path, phase="A", quantizer="rqvae", trials=None):
+    work(tmp_path, "toys", phase, quantizer, trials)
     return optuna.load_study(study_name=f"{phase}-{quantizer}", storage=_journal(tmp_path / "toys"))
 
 
@@ -181,6 +181,39 @@ def test_a_worker_stops_at_the_budget_of_complete_and_pruned_trials(tmp_path, ru
     assert _states(study) == [TrialState.COMPLETE, TrialState.FAIL, TrialState.PRUNED, TrialState.COMPLETE]
 
 
+def test_a_worker_with_a_trial_limit_stops_before_the_budget(tmp_path, run_trial, git, cleaned):
+    init(tmp_path, "toys", "A", "rqvae")  # budget 30
+
+    search_driver.main(["work", "--root", str(tmp_path), "--dataset", "toys", "--phase", "A", "--quantizer", "rqvae",
+                        "--trials", "1"])
+
+    study = optuna.load_study(study_name="A-rqvae", storage=_journal(tmp_path / "toys"))
+    assert _states(study) == [TrialState.COMPLETE]
+
+
+def test_the_budget_stops_a_worker_before_its_trial_limit(tmp_path, run_trial, git, cleaned, monkeypatch):
+    monkeypatch.setitem(search_driver.TRIALS, "A", 1)
+    init(tmp_path, "toys", "A", "rqvae")
+
+    study = _work(tmp_path, trials=5)
+
+    assert _states(study) == [TrialState.COMPLETE]
+
+
+def test_a_worker_started_on_a_full_study_runs_nothing(tmp_path, run_trial, git, cleaned, monkeypatch):
+    # the pruned trial counts: 2 of 2
+    monkeypatch.setitem(search_driver.TRIALS, "A", 2)
+    init(tmp_path, "toys", "A", "rqvae")
+    run_trial.side_effect = [0.1, optuna.TrialPruned()]
+    study = _work(tmp_path)
+
+    with pytest.raises(ValueError) as raised:
+        _work(tmp_path, trials=1)
+
+    assert str(raised.value) == "A-rqvae of toys already has its 2 trials"
+    assert _states(study) == [TrialState.COMPLETE, TrialState.PRUNED]
+
+
 def test_a_worker_stops_after_three_failed_trials_in_a_row(tmp_path, run_trial, git, cleaned):
     # the complete third trial resets the count; the budget of 30 is never reached
     init(tmp_path, "toys", "A", "rqvae")
@@ -192,11 +225,11 @@ def test_a_worker_stops_after_three_failed_trials_in_a_row(tmp_path, run_trial, 
     assert _states(study) == [TrialState.FAIL, TrialState.FAIL, TrialState.COMPLETE] + [TrialState.FAIL] * 3
 
 
-def test_an_rqkmeans_worker_runs_one_enqueued_point(tmp_path, run_trial, git, cleaned):
+def test_an_rqkmeans_worker_runs_one_enqueued_point_whatever_its_trial_limit(tmp_path, run_trial, git, cleaned):
     init(tmp_path, "toys", "A", "rqkmeans")
 
     _work(tmp_path, quantizer="rqkmeans")
-    study = _work(tmp_path, quantizer="rqkmeans")
+    study = _work(tmp_path, quantizer="rqkmeans", trials=5)
 
     # two workers, two points: the other two still wait; points are taken in the order init enqueued them
     assert _states(study) == [TrialState.COMPLETE] * 2 + [TrialState.WAITING] * 2
