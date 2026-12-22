@@ -18,13 +18,13 @@ import wandb
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.study import MaxTrialsCallback
-from optuna.trial import FixedTrial, FrozenTrial, TrialState, create_trial
+from optuna.trial import FixedTrial, FrozenTrial, TrialState
 
 from search import spaces, stages
 
 REPO = Path(__file__).resolve().parent
-ROOT = REPO.parent / "search"
-SEED = 42  # every search trial, so Phase B trial 0 is a Phase A trial with the seed of the others
+ROOT = REPO.parent / "search_cosine"  # "search" holds the runs whose Phase B had a constant learning rate
+SEED = 42  # every search trial
 TRIALS = {"A": 30, "B": 20, "S": 50}  # complete or pruned trials per study; S, SASRec's, is A + B of a SID model
 MAX_FAILS = 3
 FINAL_EPOCHS_FACTOR = 2  # final runs train twice the search's epochs (SID models: 200k steps)
@@ -41,30 +41,23 @@ def trial_folder(root: str | Path, dataset: str, study_name: str, number: int, s
 
 
 def init(root: str | Path, dataset: str, phase: str, quantizer: str, a_trial: int | None = None) -> optuna.Study:
-    """Create the study; Phase A and S enqueue their reference or grid, Phase B adds Phase A trial `a_trial`."""
+    """Create the study with its reference or grid enqueued; Phase B trains on the SIDs of Phase A trial `a_trial`."""
     stages.config_parts(dataset, quantizer)  # ValueError without search configs
     if (phase == "B") != (a_trial is not None):
         raise ValueError("Phase B needs a_trial, Phase A and S take none")
     grid = spaces.grid(phase, quantizer)  # ValueError for another phase
     (Path(root) / dataset).mkdir(parents=True, exist_ok=True)
     if phase == "B":
-        # the Phase A trial ran the reference recommender on its own SIDs with the search seed: a Phase B trial
-        a_study = optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset))
-        source = _complete_trial(a_study, a_trial)
-        fixed = FixedTrial(spaces.reference(phase, quantizer))
-        spaces.space(phase, quantizer)(fixed)
-        # built before the study, so a failed call leaves no study behind
-        first = create_trial(params=fixed.params, distributions=fixed.distributions, value=source.value)
+        # checked before the study is created, so a failed call leaves no study behind
+        _complete_trial(optuna.load_study(study_name=f"A-{quantizer}", storage=storage(root, dataset)), a_trial)
     study = optuna.create_study(storage=storage(root, dataset), study_name=f"{phase}-{quantizer}",
                                 direction="maximize")
-    if phase != "B":
-        points = [dict(zip(grid, point)) for point in itertools.product(*grid.values())] if grid \
-            else [spaces.reference(phase, quantizer)]
-        for params in points:
-            study.enqueue_trial(params)
-    else:
+    if phase == "B":
         study.set_user_attr("a_trial", a_trial)
-        study.add_trial(first)
+    points = [dict(zip(grid, point)) for point in itertools.product(*grid.values())] if grid \
+        else [spaces.reference(phase, quantizer)]
+    for params in points:
+        study.enqueue_trial(params)
     return study
 
 

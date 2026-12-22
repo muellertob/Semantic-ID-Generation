@@ -1,4 +1,4 @@
-# The Stage-2 reference configuration (TIGER's model with GRID's optimizer values, no LR schedule, no early
+# The Stage-2 reference configuration (TIGER's model with GRID's optimizer values, no early
 # stopping, best validation NDCG@10 checkpoint); the step budget comes from the dataset part (vocabulary, levels
 # and saving are set by the driver).
 seq2seq:
@@ -13,7 +13,9 @@ seq2seq:
   # optimization
   learning_rate: 5e-4
   weight_decay: 1e-6
-  use_lr_scheduler: False
+  use_lr_scheduler: False         # Phase A; Phase B and the finals switch it on (search/spaces.py, _recommender)
+  warmup_steps: 10000             # linear warm-up, then cosine to lr_min_ratio x learning_rate at the last step
+  lr_min_ratio: 0.1
   batch_size: 256
 
   # data

@@ -194,6 +194,8 @@ def test_no_config_part_sets_a_driver_key(dataset, quantizer, tmp_path):
 # | rqkmeans           | general.wandb_entity            | -   | the W&B entity      | shared part; unread       |
 # | rqkmeans           | general.wandb_project_quantizer | -   | mt-<data>-quantizer | shared part; unread       |
 # | recommender (Toys) | general.wandb_project_quantizer | -   | mt-amazon-quantizer | = train_seq2seq's default |
+# | recommender        | seq2seq.warmup_steps            | -   | 10000               | read by Phase B's cosine  |
+# | recommender        | seq2seq.lr_min_ratio            | -   | 0.1                 | read by Phase B's cosine  |
 # | recommender        | seq2seq.codebook_size           | 256 | -                   | driver key (SID source)   |
 # |                    |                                 | /288|                     |                           |
 # | recommender        | seq2seq.codebook_layers         | 3   | -                   | driver key (SID source)   |
@@ -244,7 +246,8 @@ def test_search_quantizer_config_is_the_old_default_run_up_to_the_named_differen
 @pytest.mark.parametrize("dataset, quantizer", PAIRS)
 def test_search_recommender_config_is_the_old_reference_up_to_the_named_differences(dataset, quantizer, tmp_path):
     _, _, old_path = OLD_CONFIGS[(dataset, quantizer)]
-    expected = _old_config(old_path, {"general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset]})
+    expected = _old_config(old_path, {"general.wandb_project_quantizer": QUANTIZER_PROJECT[dataset],
+                                      "seq2seq.warmup_steps": 10000, "seq2seq.lr_min_ratio": 0.1})
     assert _merged(stages.config_parts(dataset, quantizer)[1], tmp_path) == expected
 
 # ---- quantizer stage ------------------------------------------------------------------------------------------

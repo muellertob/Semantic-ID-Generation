@@ -4,7 +4,8 @@ The search spaces of the protocol as code: per space one dict of values.
 A tuple (low, high) is a log-uniform float, a list a categorical. Categorical values are strings where the config
 value is a list or a model size (LEVELS, SIZES), because Optuna warns for list choices with persistent storage.
 The reference dicts are the search-config defaults as Optuna params; RQ-KMeans has no reference, its grid holds
-the default. The SASRec baseline has one space (phase S), all of it numeric, see _sasrec.
+the default. The SASRec baseline has one space (phase S), all of it numeric, see _sasrec. Both recommenders search
+the same dropout values, see _dropout.
 """
 import dataclasses
 from typing import Callable
@@ -20,7 +21,7 @@ RQVAE = {"lr": (3e-3, 1e-2), "beta": (0.1, 2.0), "latent": [32, 64]}
 FSQ = {"levels": list(LEVELS), "lr": (1e-4, 1e-2), "loss": ["l1", "mse"]}
 RFSQ = {"levels": list(LEVELS), "dropout": [0.0, 0.5, 1.0], "lr": (1e-4, 1e-2), "loss": ["l1", "mse"]}
 RQKMEANS = {"input": ["l2", "center_l2"], "normalize_residuals": [True, False]}
-RECOMMENDER = {"lr": (1e-4, 3e-3), "dropout": [0.1, 0.2, 0.3], "weight_decay": (1e-6, 1e-1), "size": list(SIZES)}
+RECOMMENDER = {"lr": (1e-4, 3e-3), "weight_decay": (1e-6, 1e-1), "size": list(SIZES)}  # and _dropout
 SASREC_NAME = "sasrec"  # the SASRec baseline, passed where a SID study names its quantizer
 
 _REFERENCES = {
@@ -44,6 +45,11 @@ def _suggest(trial: optuna.Trial, values: dict) -> dict:
     # reads the dict as passed, so a changed module dict changes the space
     return {name: trial.suggest_float(name, *v, log=True) if isinstance(v, tuple)
             else trial.suggest_categorical(name, v) for name, v in values.items()}
+
+
+def _dropout(trial: optuna.Trial) -> float:
+    """0, 0.1, ..., 0.5, numeric so TPE knows the order; rounded, since Optuna's third step is 0.30000000000000004."""
+    return round(trial.suggest_float("dropout", 0.0, 0.5, step=0.1), 1)
 
 
 def _rqvae(trial: optuna.Trial) -> Overrides:
@@ -74,8 +80,10 @@ def _rqkmeans(trial: optuna.Trial) -> Overrides:
 
 
 def _recommender(trial: optuna.Trial) -> Overrides:
+    """Phase B, its confirmations and the finals train with the cosine schedule; Phase A keeps the constant lr."""
     p = _suggest(trial, RECOMMENDER)
-    return Overrides({}, {"seq2seq.learning_rate": p["lr"], "seq2seq.dropout": p["dropout"],
+    return Overrides({}, {"seq2seq.use_lr_scheduler": True,
+                          "seq2seq.learning_rate": p["lr"], "seq2seq.dropout": _dropout(trial),
                           "seq2seq.weight_decay": p["weight_decay"], "seq2seq.d_model": SIZES[p["size"]]["d_model"],
                           "seq2seq.d_ff": SIZES[p["size"]]["d_ff"], "seq2seq.num_heads": SIZES[p["size"]]["num_heads"]})
 
@@ -88,7 +96,7 @@ def _sasrec(trial: optuna.Trial) -> Overrides:
     """
     return Overrides({}, {
         "sasrec.learning_rate": trial.suggest_float("lr", 1e-4, 1e-2, log=True),
-        "sasrec.dropout": round(trial.suggest_float("dropout", 0.0, 0.5, step=0.1), 1),  # 0.30000000000000004 -> 0.3
+        "sasrec.dropout": _dropout(trial),
         "sasrec.hidden_dim": 2 ** trial.suggest_int("log2_hidden", 5, 8),
         "sasrec.num_blocks": trial.suggest_int("blocks", 1, 3),
         "sasrec.num_heads": 2 ** trial.suggest_int("log2_heads", 0, 2)})

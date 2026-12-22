@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import optuna
 import pytest
-from optuna.distributions import CategoricalDistribution, FloatDistribution
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState
@@ -69,21 +68,22 @@ def test_an_rqkmeans_phase_a_study_enqueues_its_grid(tmp_path):
     assert study.get_trials(states=(TrialState.WAITING,)) == []
 
 
-def test_phase_b_starts_with_the_phase_a_trial_as_its_reference_trial(tmp_path):
-    # trial 1 is the later one, so a source taken by position from the end would give 0.07
+def test_a_phase_b_study_starts_with_the_reference_to_be_trained(tmp_path):
+    # the Phase A trial ran the same reference, but at a constant learning rate: its value 0.05 is not taken over
+    _phase_a_with(tmp_path, (0.05, TrialState.COMPLETE))
+
+    study = init(tmp_path, "toys", "B", "rqvae", a_trial=0)
+
+    assert [(trial.state, trial.value) for trial in study.trials] == [(TrialState.WAITING, None)]
+    assert _run(study, "B", "rqvae", 0.06) == RECOMMENDER_REFERENCE
+
+
+def test_a_phase_b_study_records_the_phase_a_trial_whose_sids_it_uses(tmp_path):
+    # trial 0 is neither the last nor the best one
     _phase_a_with(tmp_path, (0.05, TrialState.COMPLETE), (0.07, TrialState.COMPLETE))
 
     study = init(tmp_path, "toys", "B", "rqvae", a_trial=0)
 
-    [first] = study.trials
-    assert first.state == TrialState.COMPLETE
-    assert first.value == 0.05
-    assert first.params == RECOMMENDER_REFERENCE
-    # the Phase B space, so TPE reads trial 0 like a sampled trial
-    assert first.distributions == {"lr": FloatDistribution(1e-4, 3e-3, log=True),
-                                   "dropout": CategoricalDistribution([0.1, 0.2, 0.3]),
-                                   "weight_decay": FloatDistribution(1e-6, 1e-1, log=True),
-                                   "size": CategoricalDistribution(["S", "M"])}
     assert study.user_attrs == {"a_trial": 0}
 
 
@@ -234,23 +234,22 @@ def test_a_phase_a_trial_fits_the_sampled_quantizer_with_the_search_seed(tmp_pat
 
 
 def test_a_phase_b_trial_trains_on_the_sids_of_its_phase_a_trial(tmp_path, run_trial, git, cleaned, monkeypatch):
-    # trial 7 of Phase A is the source; Phase B's own trial numbers start at 1 after the added trial 0
+    # trial 7 of Phase A is the source; Phase B's trial 0 is its enqueued reference, size S: 128, 1024, 6 heads
     _phase_a_with(tmp_path, *[(0.01, TrialState.COMPLETE)] * 8)
     init(tmp_path, "toys", "B", "rqvae", a_trial=7)
-    # enqueued so the trial's overrides are known: the reference's
-    optuna.load_study(study_name="B-rqvae", storage=_journal(tmp_path / "toys")).enqueue_trial(RECOMMENDER_REFERENCE)
-    monkeypatch.setitem(search_driver.TRIALS, "B", 2)  # the added trial 0 and one run
+    monkeypatch.setitem(search_driver.TRIALS, "B", 1)
 
     _work(tmp_path, phase="B")
 
     [(spec, folder, _)] = [call.args for call in run_trial.call_args_list]
     assert spec == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="B", quantizer_overrides={},
-        recommender_overrides={"seq2seq.learning_rate": 5e-4, "seq2seq.dropout": 0.1, "seq2seq.weight_decay": 1e-6,
+        recommender_overrides={"seq2seq.use_lr_scheduler": True,
+                               "seq2seq.learning_rate": 5e-4, "seq2seq.dropout": 0.1, "seq2seq.weight_decay": 1e-6,
                                "seq2seq.d_model": 128, "seq2seq.d_ff": 1024, "seq2seq.num_heads": 6},
         seed=42, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0007"),
         run_test=False)
-    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0001"
+    assert folder == tmp_path / "toys" / "B-rqvae" / "trial_0000"
 
 
 def test_a_trial_records_its_host_gpu_and_commit(tmp_path, run_trial, git, cleaned, monkeypatch):
@@ -325,13 +324,14 @@ B_TRIAL = {"lr": 1e-3, "dropout": 0.2, "weight_decay": 1e-4, "size": "M"}
 def _studies(tmp_path, phase_b=False):
     """
     A-rqvae with A_TRIAL as trial 3 (trial 0 the reference, trials 1-2 sampled); with phase_b also B-rqvae from it,
-    B_TRIAL as trial 1.
+    B_TRIAL as trial 1 (trial 0 the reference).
     """
     study = _phase_a_with(tmp_path, *[(0.01, TrialState.COMPLETE)] * 3)
     study.enqueue_trial(A_TRIAL)
     _run(study, "A", "rqvae", 0.05)
     if phase_b:
         study = init(tmp_path, "toys", "B", "rqvae", a_trial=3)
+        _run(study, "B", "rqvae", 0.01)
         study.enqueue_trial(B_TRIAL)
         _run(study, "B", "rqvae", 0.05)
     return study
@@ -367,7 +367,8 @@ def test_a_phase_b_confirmation_trains_on_the_sids_of_its_phase_a_trial_with_the
     # model size M: d_model 256, d_ff 2048, 12 heads
     assert spec == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="confirm", quantizer_overrides={},
-        recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
+        recommender_overrides={"seq2seq.use_lr_scheduler": True,
+                               "seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12},
         seed=7, semids_from=str(tmp_path / "toys" / "A-rqvae" / "trial_0003_seed7"),
         run_test=False)
@@ -387,7 +388,8 @@ def test_a_final_run_fits_the_phase_a_trial_anew_and_trains_the_phase_b_trial_tw
     assert spec == TrialSpec(
         dataset="toys", quantizer="rqvae", phase="final",
         quantizer_overrides={"train.learning_rate": 5e-3, "model.beta": 1.0, "model.latent_dimension": 64},
-        recommender_overrides={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
+        recommender_overrides={"seq2seq.use_lr_scheduler": True,
+                               "seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2, "seq2seq.weight_decay": 1e-4,
                                "seq2seq.d_model": 256, "seq2seq.d_ff": 2048, "seq2seq.num_heads": 12,
                                "seq2seq.num_epochs": 2942},
         seed=seed, semids_from=None, run_test=True)

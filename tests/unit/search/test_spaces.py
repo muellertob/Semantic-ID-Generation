@@ -1,8 +1,8 @@
 """
 Tests for search/spaces.py: each space maps a trial's parameters to the config overrides of its stage, the
-distributions are the protocol's, the references are the search-config defaults and lie in their spaces, the
-RQ-KMeans grid is its space, every override key exists in the search configs and none is a driver key. The SASRec
-baseline's space (phase S) is one more TPE study.
+distributions are the protocol's, the references are the search-config defaults (Phase B adds the cosine schedule)
+and lie in their spaces, the RQ-KMeans grid is its space, every override key exists in the search configs and none is
+a driver key. The SASRec baseline's space (phase S) is one more TPE study.
 """
 import warnings
 
@@ -39,7 +39,7 @@ GRID_POINTS = [{"input": "l2", "normalize_residuals": True}, {"input": "l2", "no
 OTHER_POINTS = [(("A", "rqvae"), {"lr": 3e-3, "beta": 2.0, "latent": 64}),
                 (("A", "fsq"), {"levels": "2x8", "lr": 1e-4, "loss": "mse"}),
                 (("A", "rfsq"), {"levels": "2x8", "dropout": 0.0, "lr": 1e-2, "loss": "mse"}),
-                (("B", "rqvae"), {"lr": 3e-3, "dropout": 0.3, "weight_decay": 1e-1, "size": "M"}),
+                (("B", "rqvae"), {"lr": 3e-3, "dropout": 0.5, "weight_decay": 1e-1, "size": "M"}),
                 (("S", "sasrec"), {"lr": 1e-2, "dropout": 0.0, "log2_hidden": 8, "blocks": 3, "log2_heads": 2})]
 REFERENCES = {("A", "rqvae"): RQVAE_REFERENCE, ("A", "fsq"): FSQ_REFERENCE, ("A", "rfsq"): RFSQ_REFERENCE,
               ("B", "rqvae"): RECOMMENDER_REFERENCE, ("S", "sasrec"): SASREC_REFERENCE}
@@ -84,10 +84,12 @@ def test_sasrec_space_maps_the_exponents_to_widths_and_sets_no_quantizer():
 
 # M doubles every width of S (TIGER's model): d_model, d_ff and the attention's heads at d_kv 64
 @pytest.mark.parametrize("size, d_model, d_ff, num_heads", [("M", 256, 2048, 12), ("S", 128, 1024, 6)])
-def test_recommender_space_maps_the_size_to_model_feed_forward_and_attention_width(size, d_model, d_ff, num_heads):
-    params = {"lr": 1e-3, "dropout": 0.2, "weight_decay": 1e-4, "size": size}
+def test_recommender_space_sets_the_schedule_the_rounded_dropout_and_the_widths_of_the_size(size, d_model, d_ff, num_heads):
+    # Optuna's third dropout step is 0.30000000000000004, the config gets 0.3; every trial has the cosine schedule
+    params = {"lr": 1e-3, "dropout": 0.30000000000000004, "weight_decay": 1e-4, "size": size}
     assert overrides_of(("B", "rqvae"), params) == Overrides(
-        quantizer={}, recommender={"seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.2,
+        quantizer={}, recommender={"seq2seq.use_lr_scheduler": True,
+                                   "seq2seq.learning_rate": 1e-3, "seq2seq.dropout": 0.3,
                                    "seq2seq.weight_decay": 1e-4, "seq2seq.d_model": d_model, "seq2seq.d_ff": d_ff,
                                    "seq2seq.num_heads": num_heads})
 
@@ -110,7 +112,7 @@ EXPECTED_DISTRIBUTIONS = [
     (("A", "rqkmeans"), {"input": CategoricalDistribution(["l2", "center_l2"]),
                          "normalize_residuals": CategoricalDistribution([True, False])}),
     (("B", "rqvae"), {"lr": FloatDistribution(1e-4, 3e-3, log=True),
-                      "dropout": CategoricalDistribution([0.1, 0.2, 0.3]),
+                      "dropout": FloatDistribution(0.0, 0.5, step=0.1),
                       "weight_decay": FloatDistribution(1e-6, 1e-1, log=True),
                       "size": CategoricalDistribution(["S", "M"])}),
     # hidden 32-256 and 1-4 heads as exponents of two; every parameter ordered, none categorical
@@ -164,13 +166,33 @@ def test_the_reference_is_a_fresh_copy(study):
 
 @pytest.mark.parametrize("dataset", DATASETS)
 @pytest.mark.parametrize("study", TPE_STUDIES)
-def test_the_reference_overrides_equal_the_search_config_defaults(dataset, study, tmp_path):
+def test_the_reference_overrides_equal_the_search_config_defaults_except_phase_bs_schedule(dataset, study, tmp_path):
     overrides = overrides_of(study, reference(*study))
     stage = 0 if study[0] == "A" else 1
     values = overrides.recommender if stage else overrides.quantizer
     merged = OmegaConf.load(write_resolved_config(config_parts(dataset, study[1])[stage], {}, tmp_path / "c.yaml"))
     config = OmegaConf.to_container(merged)
+    values.pop("seq2seq.use_lr_scheduler", None)  # the one default Phase B does not keep, see the schedule tests
     assert {key: config[key.split(".")[0]][key.split(".")[1]] for key in values} == values
+
+
+def _schedule(dataset, study, tmp_path):
+    """The schedule keys of the resolved recommender config of the study's reference trial."""
+    overrides = overrides_of(study, reference(*study)).recommender
+    config = OmegaConf.load(write_resolved_config(config_parts(dataset, study[1])[1], overrides, tmp_path / "c.yaml"))
+    return {key: config.seq2seq[key] for key in ("use_lr_scheduler", "warmup_steps", "lr_min_ratio")}
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_phase_b_trains_with_a_10k_warmup_and_a_cosine_to_a_tenth_of_the_peak(dataset, tmp_path):
+    assert _schedule(dataset, ("B", "rqvae"), tmp_path) == {
+        "use_lr_scheduler": True, "warmup_steps": 10000, "lr_min_ratio": 0.1}
+
+
+@pytest.mark.parametrize("dataset", DATASETS)
+def test_phase_a_trains_at_a_constant_learning_rate(dataset, tmp_path):
+    # the finished Phase A studies ran at a constant rate; a new dataset's must be comparable
+    assert _schedule(dataset, ("A", "rqvae"), tmp_path)["use_lr_scheduler"] is False
 
 
 @pytest.mark.parametrize("dataset", DATASETS)
